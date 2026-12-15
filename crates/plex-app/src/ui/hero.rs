@@ -147,7 +147,7 @@ pub fn show(
     let item = items.get(index).copied()?;
 
     let art_rect = bleed::rect(window, hero.min.y, hero.height() + ART_OVERHANG);
-    let texture = artwork.texture(
+    let texture = artwork.hero_texture(
         home::hero_art(item),
         art_rect.width() as u32,
         art_rect.height() as u32,
