@@ -958,9 +958,7 @@ impl TokenStore for FileTokenStore {
 /// keys still validate, and the pre-keying token. For moving them into an OS
 /// keystore ([`CredentialManagerStore::adopt_file_tokens`]); consent is not
 /// needed to *read* what an earlier run already wrote.
-pub(crate) fn file_tokens(
-    paths: &StorePaths,
-) -> Result<(Vec<(TokenKey, SecretString)>, Option<SecretString>), CoreError> {
+pub(crate) fn file_tokens(paths: &StorePaths) -> Result<FileTokens, CoreError> {
     let keyed = read_keyed(&paths.token_file())?
         .map(|record| {
             record
@@ -976,7 +974,15 @@ pub(crate) fn file_tokens(
     let legacy = read_record(&paths.legacy_token_file())?
         .filter(|record| !record.token.is_empty())
         .map(|record| SecretString::new(record.token));
-    Ok((keyed, legacy))
+    Ok(FileTokens { keyed, legacy })
+}
+
+/// What [`file_tokens`] found in the plaintext files.
+pub(crate) struct FileTokens {
+    /// The keyed entries of `tokens.json`.
+    pub(crate) keyed: Vec<(TokenKey, SecretString)>,
+    /// The pre-keying token of `token.json`.
+    pub(crate) legacy: Option<SecretString>,
 }
 
 /// Delete both plaintext token files under `paths`; absent files are fine.

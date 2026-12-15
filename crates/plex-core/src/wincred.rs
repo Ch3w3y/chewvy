@@ -21,7 +21,9 @@
 
 use crate::error::{CoreError, StorageError};
 use crate::secret::SecretString;
-use crate::tokens::{file_tokens, remove_file_tokens, Backend, StorePaths, TokenKey, TokenStore};
+use crate::tokens::{
+    file_tokens, remove_file_tokens, Backend, FileTokens, StorePaths, TokenKey, TokenStore,
+};
 
 /// Target of the pre-keying Plex slot. It cannot collide with a keyed target:
 /// those always carry a third `:<id>` part.
@@ -97,7 +99,7 @@ impl CredentialManagerStore {
     /// are left exactly as they were and the error is returned, so the caller
     /// can keep using them and try again next time. Nothing to move is `Ok`.
     pub fn adopt_file_tokens(&self, paths: &StorePaths) -> Result<(), CoreError> {
-        let (keyed, legacy) = file_tokens(paths)?;
+        let FileTokens { keyed, legacy } = file_tokens(paths)?;
         if keyed.is_empty() && legacy.is_none() {
             // Also clears an empty or quarantined leftover.
             return remove_file_tokens(paths);
