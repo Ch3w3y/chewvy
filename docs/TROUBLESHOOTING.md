@@ -117,7 +117,8 @@ Press **I** in the player to see what is playing and how it is decoded.
 ### Video stutters or the fans run hard
 
 1. Press **I** and check whether decoding is in hardware.
-2. Check that **Settings > Playback > Hardware decoding** is on.
+2. Check that **Settings > Playback > Decoding** is not on Software, and
+   try **Video quality** Balanced or Low: High spends far more GPU time.
 3. If the codec is one that only decodes in software here, choose a
    transcode from the quality menu. [The capability matrix](CAPABILITIES.md)
    lists which codecs decoded in hardware on the development machine.

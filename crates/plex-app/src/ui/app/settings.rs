@@ -4,6 +4,7 @@
 
 use egui::{Frame, Margin};
 
+use crate::player::options::{Decoding, VideoQuality};
 use crate::ui::controls::{self, Button, Kind};
 use crate::ui::rail::Entry;
 use crate::ui::{brand, chips, glass, settings, theme};
@@ -104,15 +105,34 @@ impl Ui {
             ) {
                 self.set_settings(|stored| stored.progress_sync = !sync);
             }
-            let hw = self.settings.hardware_decoding;
-            if setting_row(
+            ui.add_space(theme::SPACING_BASE);
+            let decoding = self.settings.decoding;
+            if let Some(chosen) = choice(
                 ui,
-                "Hardware decoding",
-                "Prefer hardware decoding where it is available",
-                hw,
+                "Decoding",
+                &Decoding::ALL,
+                decoding,
+                Decoding::label,
+                Decoding::note,
             ) {
-                self.set_settings(|stored| stored.hardware_decoding = !hw);
+                self.set_settings(|stored| stored.decoding = chosen);
             }
+            ui.add_space(theme::SPACING_BASE);
+            let quality = self.settings.video_quality;
+            if let Some(chosen) = choice(
+                ui,
+                "Video quality",
+                &VideoQuality::ALL,
+                quality,
+                VideoQuality::label,
+                VideoQuality::note,
+            ) {
+                self.set_settings(|stored| stored.video_quality = chosen);
+            }
+            ui.label(
+                theme::secondary("Decoding and video quality apply from the next video you start.")
+                    .size(theme::CAPTION_SIZE),
+            );
         });
     }
 
@@ -121,19 +141,56 @@ impl Ui {
     fn interface_section(&mut self, ui: &mut egui::Ui) {
         section_panel(ui, "Interface", |ui| {
             ui.label(theme::secondary("Poster size"));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = chips::GAP;
-                for size in settings::PosterSize::ALL {
-                    let chosen = self.settings.poster_size == size;
-                    let chip = chips::slot(ui, size.label());
-                    chips::paint(ui, &chip, size.label(), chosen, false);
-                    if chip.response.clicked() && !chosen {
-                        self.set_settings(|settings| settings.poster_size = size);
-                    }
-                }
-            });
+            let current = self.settings.poster_size;
+            if let Some(size) = chip_row(
+                ui,
+                &settings::PosterSize::ALL,
+                current,
+                settings::PosterSize::label,
+            ) {
+                self.set_settings(|settings| settings.poster_size = size);
+            }
         });
     }
+}
+
+/// One row of chips, the `current` one lit; answers the chip clicked when it
+/// is not already the current one.
+fn chip_row<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    all: &[T],
+    current: T,
+    label: fn(T) -> &'static str,
+) -> Option<T> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = chips::GAP;
+        for &option in all {
+            let chosen = option == current;
+            let chip = chips::slot(ui, label(option));
+            chips::paint(ui, &chip, label(option), chosen, false);
+            if chip.response.clicked() && !chosen {
+                picked = Some(option);
+            }
+        }
+    });
+    picked
+}
+
+/// A titled choice of a few options with the current one's trade-off written
+/// under it, so what a choice costs is read before it is made.
+fn choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    title: &str,
+    all: &[T],
+    current: T,
+    label: fn(T) -> &'static str,
+    note: fn(T) -> &'static str,
+) -> Option<T> {
+    ui.label(theme::secondary(title));
+    let picked = chip_row(ui, all, current, label);
+    ui.label(theme::secondary(note(picked.unwrap_or(current))).size(theme::CAPTION_SIZE));
+    picked
 }
 
 /// What this build is, whose it is not, and the attribution its bundled

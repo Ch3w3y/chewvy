@@ -3,8 +3,9 @@
 //!
 //! The Settings screen edits these and they are written back on every change.
 //! Only the interface one is read by the browsing UI (the poster band in
-//! [`crate::ui::grid`]). Hardware decoding is read when playback starts
-//! (mpv `hwdec`); progress sync is stored only, as nothing reports progress yet.
+//! [`crate::ui::grid`]). Decoding and video quality are read when playback
+//! starts ([`crate::player::options`]); progress sync is stored only, as
+//! nothing reports progress yet.
 
 use std::path::Path;
 
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use plex_core::tokens::StorePaths;
 
+use crate::player::options::{Decoding, Video, VideoQuality};
 use crate::theme_art::ThemeId;
 
 /// The settings file's name under the app config dir.
@@ -78,8 +80,10 @@ pub struct Settings {
     /// Ask the server to keep this client's watched state in step. Off until it
     /// is asked for.
     pub progress_sync: bool,
-    /// Prefer hardware decoding where the player can use it.
-    pub hardware_decoding: bool,
+    /// Where the player decodes video.
+    pub decoding: Decoding,
+    /// How much GPU work and memory the player spends on the picture.
+    pub video_quality: VideoQuality,
     /// Poster width the grid lays out with.
     pub poster_size: PosterSize,
     /// Move HDR and Dolby Vision videos to the HDR window as soon as they are
@@ -101,7 +105,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             progress_sync: false,
-            hardware_decoding: true,
+            decoding: Decoding::default(),
+            video_quality: VideoQuality::default(),
             poster_size: PosterSize::default(),
             hdr_auto: false,
             hdr_fullscreen: true,
@@ -113,13 +118,31 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// The playback choices [`crate::player::start`] takes.
+    #[must_use]
+    pub fn video(&self) -> Video {
+        Video {
+            decoding: self.decoding,
+            quality: self.video_quality,
+        }
+    }
+}
+
 /// A stored [`Settings`]: a field an older or partial file does not name keeps
 /// its default.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 struct Stored {
     progress_sync: bool,
+    /// The on/off switch decoding was before [`Stored::decoding`]. Still
+    /// written, as "anything but Software", so an older version reading this
+    /// file keeps the closest choice it has.
     hardware_decoding: bool,
+    /// Absent from a file an older version wrote: [`Stored::hardware_decoding`]
+    /// then decides.
+    decoding: Option<Decoding>,
+    video_quality: VideoQuality,
     poster_size: PosterSize,
     hdr_auto: bool,
     hdr_fullscreen: bool,
@@ -130,10 +153,13 @@ struct Stored {
 }
 
 // A field the file leaves out takes the app's default (hardware decoding on),
-// not the type's zero value.
+// not the type's zero value; `decoding` stays unset so that an older file's
+// `hardware_decoding` is what is read.
 impl Default for Stored {
     fn default() -> Self {
-        Self::from(Settings::default())
+        let mut stored = Self::from(Settings::default());
+        stored.decoding = None;
+        stored
     }
 }
 
@@ -141,7 +167,9 @@ impl From<Settings> for Stored {
     fn from(value: Settings) -> Self {
         Self {
             progress_sync: value.progress_sync,
-            hardware_decoding: value.hardware_decoding,
+            hardware_decoding: value.decoding != Decoding::Software,
+            decoding: Some(value.decoding),
+            video_quality: value.video_quality,
             poster_size: value.poster_size,
             hdr_auto: value.hdr_auto,
             hdr_fullscreen: value.hdr_fullscreen,
@@ -157,7 +185,12 @@ impl From<Stored> for Settings {
     fn from(value: Stored) -> Self {
         Self {
             progress_sync: value.progress_sync,
-            hardware_decoding: value.hardware_decoding,
+            decoding: value.decoding.unwrap_or(if value.hardware_decoding {
+                Decoding::Auto
+            } else {
+                Decoding::Software
+            }),
+            video_quality: value.video_quality,
             poster_size: value.poster_size,
             hdr_auto: value.hdr_auto,
             hdr_fullscreen: value.hdr_fullscreen,

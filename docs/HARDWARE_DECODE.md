@@ -23,8 +23,10 @@ Quoted text is verbatim (including mpv's spelling of "fallback").
 pointer where marked.
 
 Current app configuration:
-`crates/plex-app/src/player/mod.rs` sets `vo=libmpv`,
-`hwdec=auto-safe` (else `no`), `hwdec-extra-frames=3`; the render context is
+`crates/plex-app/src/player/options.rs` sets `vo=libmpv` and the Settings
+choice of `hwdec=auto-safe` (Auto), `auto-copy-safe` (Hardware copy-back) or
+`no` (Software); `hwdec-extra-frames` is 1, 2 while deinterlacing and 3 with
+Smooth motion (`player/prefs.rs`); the render context is
 OpenGL through `GlutinResolver` (WGL/EGL/CGL via
 `glutin Display::get_proc_address`).
 

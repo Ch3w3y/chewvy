@@ -61,10 +61,15 @@ const NORMALIZE: &str = "lavfi=[dynaudnorm=g=5:f=250:r=0.9:p=0.5]";
 /// The bitstreams [`Sticky::passthrough`] passes to the receiver.
 const PASSTHROUGH: &str = "ac3,eac3,dts,dts-hd,truehd";
 
+/// What the Smooth motion switch costs, for the menu that offers it.
+pub const SMOOTH_NOTE: &str = "Blends frames to match the display's refresh rate. \
+    Keeps several full-size frames on the graphics card: at 4K that is a few \
+    hundred MiB more graphics memory, and more GPU work.";
+
 impl Sticky {
     /// The mpv property values these choices stand for.
     #[must_use]
-    pub fn properties(&self) -> [(&'static str, &'static str); 6] {
+    pub fn properties(&self) -> [(&'static str, &'static str); 7] {
         let yes_no = |on: bool| if on { "yes" } else { "no" };
         [
             ("deinterlace", yes_no(self.deinterlace)),
@@ -83,7 +88,27 @@ impl Sticky {
                 },
             ),
             ("interpolation", yes_no(self.smooth)),
+            ("hwdec-extra-frames", self.extra_frames()),
         ]
+    }
+
+    /// Spare hardware-decoder surfaces (`hwdec-extra-frames`) mpv allocates
+    /// beyond what the codec itself needs.
+    ///
+    /// mpv's default of 6 costs ~290 MiB of VRAM at 4K 10-bit (measured on
+    /// NVDEC) for no visible gain; one spare covers the frame the window is
+    /// showing. A hardware deinterlacer keeps a reference field, and
+    /// interpolation holds the frames it blends, so each gets more: too few
+    /// surfaces make mpv drop or corrupt frames rather than wait. Software
+    /// decoding has no such pool and ignores it.
+    fn extra_frames(&self) -> &'static str {
+        if self.smooth {
+            "3"
+        } else if self.deinterlace {
+            "2"
+        } else {
+            "1"
+        }
     }
 }
 
@@ -133,5 +158,28 @@ mod tests {
         assert!(props.contains(&("video-sync", "display-resample")));
         assert!(props.contains(&("interpolation", "yes")));
         assert!(props.contains(&("audio-channels", "5.1")));
+    }
+
+    #[test]
+    fn spare_decoder_surfaces_grow_only_for_what_holds_frames() {
+        let extra = |sticky: Sticky| {
+            sticky
+                .properties()
+                .into_iter()
+                .find(|(name, _)| *name == "hwdec-extra-frames")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(extra(Sticky::default()), Some("1"));
+        let deinterlace = Sticky {
+            deinterlace: true,
+            ..Sticky::default()
+        };
+        assert_eq!(extra(deinterlace), Some("2"));
+        let smooth = Sticky {
+            smooth: true,
+            deinterlace: true,
+            ..Sticky::default()
+        };
+        assert_eq!(extra(smooth), Some("3"));
     }
 }
