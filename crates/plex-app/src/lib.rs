@@ -12,8 +12,9 @@
 //!   decode interop, never for embedding the player surface;
 //! * network and player work stay off the event-loop thread (channels in and out),
 //!   so the UI stays responsive while polling or buffering;
-//! * the only state this app persists is the Plex token
-//!   (`plex_core::tokens::FileTokenStore`, `0600` under XDG config); egui's
+//! * tokens are kept in the OS keystore where there is one (Windows Credential
+//!   Manager, the Secret Service on Linux), else an owner-only plaintext file
+//!   ([`keystore`]); egui's
 //!   serde/accesskit persistence is not enabled (it needs the cache-absent
 //!   `enumn` crate);
 //! * the app flow is sign-in -> server select -> library browse -> play
@@ -62,6 +63,11 @@ pub mod theme_library;
 /// The UI foundation: the dark token set applied to the `egui::Context` and the
 /// bounded async artwork loader behind the browse rows.
 pub mod ui;
+
+/// Where tokens are kept: the Windows Credential Manager vault over
+/// `windows-sys`, the one way the app opens its token store, and the sentence
+/// the Sources screen shows about it.
+pub mod keystore;
 
 /// What this install can play from: its `sources.json` registry of a Plex
 /// account and the Jellyfin servers added to it, the token slots that go with

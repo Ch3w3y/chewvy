@@ -6,6 +6,13 @@ All notable changes to Chewvy are recorded here. The format follows
 
 ## [Unreleased]
 
+- Windows: sign-ins are kept in Windows Credential Manager instead of a
+  plaintext file; tokens saved by earlier versions move there on first start.
+  The Sources screen now says where tokens really are on each platform,
+  including when that is an unencrypted file (macOS, or no keyring on Linux).
+- Token files are written atomically, and a damaged one is set aside
+  (`.corrupt-<time>`) instead of making every later sign-in fail.
+
 ## [0.4.0] - 2026-11-15
 
 ### Added

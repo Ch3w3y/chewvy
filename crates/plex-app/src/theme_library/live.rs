@@ -16,7 +16,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use plex_core::tokens::{open_store, Consent, StorePaths};
+use plex_core::tokens::StorePaths;
 
 use super::build::{self, Shelf};
 use super::store::Store;
@@ -36,7 +36,7 @@ fn live_picks_and_contact_sheet() {
         .map_err(|e| e.message())
         .unwrap();
     let paths = StorePaths::resolve().unwrap();
-    let store = open_store(&paths, Consent::granted(), crate::sources::unix_now()).ok();
+    let store = crate::keystore::open_token_store(&paths, crate::sources::unix_now()).ok();
     let (pool, notes) = browse::Jellyfin::open(&registry.jellyfin, store.as_deref(), &device);
     assert!(notes.is_empty(), "{notes:?}");
     let sources = super::sources(None, &pool);

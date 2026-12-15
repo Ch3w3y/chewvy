@@ -134,12 +134,31 @@ query parameter are not. `docs/JELLYFIN.md` has the endpoints and sources.
 - Tokens are sent as request headers only. They are never put in a URL, so
   they stay out of mpv's logged command line too: mpv receives the header
   through `http-header-fields` for that one file.
-- Storage is the XDG Secret Service on Linux (KDE Wallet, GNOME Keyring),
-  one item per account or server. If no secret service is running, the app
-  explains that the alternative is a `0600` file that is plaintext at rest and
-  uses it only after the user agrees. On Windows and macOS the token file
-  lives in the per-user application-data folder; the platform keychains are
-  not used yet.
+- Storage is one slot per account or server (`chewvy:plex:<account uuid>`,
+  `chewvy:jellyfin:<server id>`), in the platform keystore where there is one:
+  - Windows: Windows Credential Manager, one generic credential per slot with
+    that slot name as its target, kept on this machine for this user
+    (`plex_core::wincred`, the Win32 calls in `plex-app/src/keystore.rs`).
+    Tokens an earlier build left in `%APPDATA%\chewvy\tokens.json` are moved
+    in on first start, read back, and only then is the file deleted.
+  - Linux: the XDG Secret Service (KDE Wallet, GNOME Keyring).
+  - macOS, and Linux or Windows when that keystore does not answer: a file in
+    the per-user config folder that only the user can read (`0600` on Unix,
+    the private profile folder on Windows). It is **plaintext at rest**; the
+    macOS Keychain is not used yet.
+- The plaintext file needs a consent (`plex_core::tokens::Consent`). The
+  desktop app does not interrupt sign-in with a separate question: someone
+  signing in wants to stay signed in, and without a keystore the file is the
+  only way to. Instead the consent is implied by signing in and disclosed: the
+  Sources screen says where tokens are kept, naming the unencrypted file when
+  that is the store in use, and removing a source deletes its token. The
+  recorded choice (`token-store-choice.json`) says `implied-by-sign-in` and
+  does not claim the consent text was shown; a front end that does show
+  `CONSENT_TEXT` records `shown-and-accepted` with the text.
+- Token files and the recorded choice are written atomically (temp file in
+  the same folder, flushed, renamed over the old one). A file that still fails
+  to parse is moved aside to `<name>.corrupt-<unix seconds>` and treated as
+  empty, so it costs one sign-in rather than breaking every later one.
 - Config lives in `$XDG_CONFIG_HOME/chewvy` (Linux), `%APPDATA%\chewvy`
   (Windows) or `~/Library/Application Support/chewvy` (macOS); the artwork
   cache in the matching cache directory. A folder left by a build from before
