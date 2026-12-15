@@ -268,3 +268,65 @@ fn an_install_moves_from_download_through_its_steps_to_a_restart() {
     assert_eq!(updater.state, State::Failed("no room".to_owned()));
     assert_eq!(updater.offered(), Some(&release));
 }
+
+#[test]
+fn moved_aside_files_get_unique_names_that_tidy_still_finds() {
+    let exe = PathBuf::from("C:/Program Files/Chewvy/chewvy.exe");
+    let first = install::old_path(&exe, &install::unique_tag());
+    let second = install::old_path(&exe, &install::unique_tag());
+    assert_ne!(
+        first, second,
+        "a second update must not reuse the first one's name"
+    );
+    for old in [&first, &second] {
+        assert_eq!(old.parent(), exe.parent());
+        assert_eq!(old.extension().and_then(|e| e.to_str()), Some("old"));
+        let name = old.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        assert!(name.starts_with("chewvy.exe."), "{name}");
+    }
+}
+
+#[test]
+fn tidy_removes_every_old_file_whatever_its_tag() {
+    let dir = std::env::temp_dir().join(format!("chewvy-tidy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_default();
+    for name in [
+        "chewvy.exe",
+        "chewvy.exe.old",
+        "libmpv-2.dll.1-2-3.old",
+        "a.OLD",
+    ] {
+        std::fs::write(dir.join(name), "x").unwrap_or_default();
+    }
+    install::remove_old_files(&dir);
+    let left: Vec<String> = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(left, ["chewvy.exe"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_helper_that_runs_too_long_is_stopped() {
+    let started = std::time::Instant::now();
+    let mut sleep = std::process::Command::new("sleep");
+    sleep.arg("30");
+    let result = install::command(&mut sleep, "wait", Duration::from_millis(300));
+    assert!(result.is_err_and(|why| why.contains("did not finish")));
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    let mut quick = std::process::Command::new("true");
+    assert_eq!(
+        install::command(&mut quick, "pass", Duration::from_secs(10)),
+        Ok(())
+    );
+    let mut fails = std::process::Command::new("false");
+    assert!(install::command(&mut fails, "fail", Duration::from_secs(10)).is_err());
+}
