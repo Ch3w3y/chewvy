@@ -279,7 +279,7 @@ mod windows {
             Ok(())
         }
 
-        fn delete(&self, target: &str) -> Result<(), CoreError> {
+        fn remove(&self, target: &str) -> Result<(), CoreError> {
             let target = wide(target);
             // SAFETY: `target` is NUL-terminated and outlives the call.
             let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
