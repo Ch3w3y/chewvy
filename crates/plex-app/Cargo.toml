@@ -49,9 +49,11 @@ jiff = { workspace = true }
 # shell has no console to read an error line from. Path and signatures confirmed
 # against windows-sys-0.61.2/src/Windows/Win32/UI/WindowsAndMessaging/mod.rs.
 [target.'cfg(windows)'.dependencies]
-# Also the local UTC offset (theme_library::system), and AttachConsole for the
-# GUI-subsystem build's command-line modes (diag::attach_parent_console).
-windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Time", "Win32_System_Console"] }
+# Also the local UTC offset (theme_library::system), AttachConsole for the
+# GUI-subsystem build's command-line modes (diag::attach_parent_console), and
+# the Windows Credential Manager token vault (src/keystore.rs, CredReadW/
+# CredWriteW/CredDeleteW/CredFree). Features are not recorded in Cargo.lock.
+windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Time", "Win32_System_Console", "Win32_Security_Credentials"] }
 
 [dev-dependencies]
 env_logger = { workspace = true }

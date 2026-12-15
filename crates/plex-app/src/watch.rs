@@ -18,8 +18,7 @@ use plex_core::progress::{PlayState, ProgressUpdate};
 use plex_core::resources::ServerResource;
 use plex_core::secret::{SecretString, REDACTED};
 use plex_core::tokens::{
-    delete_plex_token, load_plex_token, open_store, save_plex_token, Consent, StorePaths, TokenKey,
-    TokenStore,
+    delete_plex_token, load_plex_token, save_plex_token, StorePaths, TokenKey, TokenStore,
 };
 
 use crate::add_source::{self, AddFailure, DiscoveredServer, ValidatedServer};
@@ -1099,12 +1098,16 @@ fn plex_account_id() -> Option<String> {
         .and_then(|paths| connect::read_plex_account(&paths.config_dir))
 }
 
+/// The token store for this machine: Credential Manager on Windows, the Secret
+/// Service on Linux, else the owner-only plaintext file with the consent the
+/// app implies by signing in and discloses on the Sources screen (see
+/// [`crate::keystore`]).
 fn token_store() -> Option<Box<dyn TokenStore>> {
     let paths = StorePaths::resolve().ok()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-    open_store(&paths, Consent::granted(), now).ok()
+    crate::keystore::open_token_store(&paths, now).ok()
 }
 
 /// The Plex token slot, keyed by the remembered plex.tv account uuid — or

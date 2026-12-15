@@ -22,6 +22,20 @@ All notable changes to Chewvy are recorded here. The format follows
   says what happened before it closes. The window prefers a
   hardware-accelerated OpenGL configuration, asks for a robust context, and
   `chewvy.exe` asks hybrid-graphics laptops for the discrete GPU.
+- Diagnostics: the Windows build no longer opens a console window (its
+  command-line modes attach to the terminal they were started from); logs also
+  go to a redacted, size-capped, rotated file, and a crash leaves a report with
+  a backtrace (and a dialog on Windows). A background worker that panics is
+  restarted, and the window says so when it cannot be.
+- Updates: leftover files are tidied off the start path, the silent installer
+  is stopped after 10 minutes, and a second update in one session no longer
+  fails on the first one's `.old` files.
+- Windows: sign-ins are kept in Windows Credential Manager instead of a
+  plaintext file; tokens saved by earlier versions move there on first start.
+  The Sources screen now says where tokens really are on each platform,
+  including when that is an unencrypted file (macOS, or no keyring on Linux).
+- Token files are written atomically, and a damaged one is set aside
+  (`.corrupt-<time>`) instead of making every later sign-in fail.
 
 ### Changed
 
@@ -32,17 +46,6 @@ All notable changes to Chewvy are recorded here. The format follows
   Software, and the earlier on/off switch carries over. Fewer spare decoder
   frames, a smaller artwork budget and narrower artwork fetches also cut
   graphics memory use.
-
-### Fixed
-
-- Diagnostics: the Windows build no longer opens a console window (its
-  command-line modes attach to the terminal they were started from); logs also
-  go to a redacted, size-capped, rotated file, and a crash leaves a report with
-  a backtrace (and a dialog on Windows). A background worker that panics is
-  restarted, and the window says so when it cannot be.
-- Updates: leftover files are tidied off the start path, the silent installer
-  is stopped after 10 minutes, and a second update in one session no longer
-  fails on the first one's `.old` files.
 
 ## [0.4.0] - 2026-11-15
 

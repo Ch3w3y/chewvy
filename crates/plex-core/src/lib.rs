@@ -37,13 +37,18 @@ pub mod secret;
 /// exported from [`tokens`] so storage has a single import site.
 pub mod secret_service;
 
+/// The Windows Credential Manager token backend over an app-supplied
+/// [`tokens::CredentialVault`]; re-exported from [`tokens`].
+pub mod wincred;
+
 /// Plex PIN browser-authorization state machine: create pin, poll,
 /// pending -> claimed | expired | cancelled | network_error | rejected(401/422),
 /// bounded backoff, no blind retry, no password path.
 pub mod auth;
 
-/// Token storage abstraction: XDG Secret Service over zbus 5.19.0 first, a
-/// `0600` file fallback only behind explicit, recorded in-app consent.
+/// Token storage abstraction: Windows Credential Manager or the XDG Secret
+/// Service (zbus 5.19.0) first, a `0600` file fallback only behind a recorded
+/// consent.
 pub mod tokens;
 
 /// `api/v2` account (`GET /api/v2/user`) and logout

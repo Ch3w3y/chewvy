@@ -30,14 +30,6 @@ const BADGE_MARK: f32 = 15.0;
 const BADGE_FILL: u8 = 18;
 const BADGE_EDGE: u8 = 60;
 const OPTION_FILL: [u8; 2] = [12, 40];
-/// The keychain this build keeps tokens in, by the name its platform uses.
-const KEYCHAIN: &str = if cfg!(target_os = "windows") {
-    "Windows Credential Manager"
-} else if cfg!(target_os = "macos") {
-    "macOS Keychain"
-} else {
-    "system keyring (Secret Service)"
-};
 
 impl Ui {
     /// With no Plex account linked, the shell opens on the Jellyfin servers on
@@ -137,9 +129,12 @@ impl Ui {
         }
         self.kind_panel(ui);
         self.add_panel(ui, true);
+        // Where tokens are is said from the store actually in use, so a
+        // plaintext file is never described as a keychain.
         let mut note = format!(
-            "Tokens live in the {KEYCHAIN}. Removing a source deletes its token from this \
-             device only, so a server that is asleep or off-network can still be forgotten."
+            "{} Removing a source deletes its token from this device only, so a server \
+             that is asleep or off-network can still be forgotten.",
+            crate::keystore::location_note()
         );
         if self.sources.plex.is_some() {
             note.insert_str(
