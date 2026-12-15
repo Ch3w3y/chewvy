@@ -6,11 +6,22 @@ All notable changes to Chewvy are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
 - Playback no longer freezes the window while mpv is busy (a network stall, a
   seek, a decoder or audio device starting): the player's state is observed
   and its controls are sent without waiting. A minimised window no longer
   ends playback with "video output failed", and an item's mpv core is fully
   shut down before the next one opens.
+- Closing the window stops playback first, so mpv's renderer is released
+  before the window's OpenGL context (a crash or hang on exit on Windows). A
+  minimised window no longer paints and presents in a busy loop, and the app
+  window repaints at most ten times a second while the HDR window plays.
+- A graphics driver reset or a failing present no longer closes Chewvy
+  silently: the window retries, recreates its surface once, and otherwise
+  says what happened before it closes. The window prefers a
+  hardware-accelerated OpenGL configuration, asks for a robust context, and
+  `chewvy.exe` asks hybrid-graphics laptops for the discrete GPU.
 
 ## [0.4.0] - 2026-11-15
 

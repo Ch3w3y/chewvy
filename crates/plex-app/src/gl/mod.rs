@@ -40,6 +40,9 @@
 #[cfg(target_os = "linux")]
 pub mod egl;
 pub mod fbo;
+pub mod gpu_preference;
+pub mod pick;
+pub mod reset;
 pub mod support;
 
 use std::ffi::CStr;
