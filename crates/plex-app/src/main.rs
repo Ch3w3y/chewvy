@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! The `chewvy` desktop binary.
 //!
 //! With no arguments it runs the app ([`plex_app::watch`]). The flags below are
@@ -28,6 +29,14 @@
 //! fixture built by `ensure_fixture`. On Windows and macOS the two EGL-backed
 //! modes above say they need the Linux harness and exit with status 2; the
 //! window modes and the no-argument app run everywhere.
+//!
+//! A release build on Windows is a GUI-subsystem program: no console window
+//! opens beside the app, and closing a terminal cannot kill it. The
+//! command-line modes attach to the console they were started from
+//! ([`plex_app::diag::attach_parent_console`]) so their output still shows.
+//! Logs go to stderr and, for the app and the server diagnostics, to a
+//! rotated file ([`plex_app::diag::log_dir`]); a panic anywhere leaves a crash
+//! report there.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -40,48 +49,6 @@ use plex_app::gl::SharedGl;
 use plex_app::overlay::VideoTexture;
 #[cfg(target_os = "linux")]
 use plex_app::render::{peak_rss_kib, MpvGlSession, SessionConfig};
-
-/// The binary's own `log` sink: everything the shell host logs (`log::error!`
-/// and `log::info!` in `plex_app::shell::host`) goes to **stderr**, so a failed
-/// window/GL setup is visible in the harness log instead of being discarded.
-/// `env_logger` is a dev-dependency of this crate, so the binary implements the
-/// two traits `log` needs rather than taking on a runtime dependency.
-struct StderrLogger;
-
-impl log::Log for StderrLogger {
-    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
-        // zbus logs every D-Bus frame at info; only its warnings are useful.
-        if meta.target().starts_with("zbus") && meta.level() > log::Level::Warn {
-            return false;
-        }
-        meta.level() <= log::max_level()
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            eprintln!("LOG {} {}", record.level(), record.args());
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-static STDERR_LOGGER: StderrLogger = StderrLogger;
-
-/// Install [`StderrLogger`]. Default level is `info`; `RUST_LOG=debug|trace|
-/// info|warn|error|off` changes it (an unparsable value keeps `info`).
-fn init_logging() {
-    let level = std::env::var("RUST_LOG")
-        .ok()
-        .and_then(|v| v.trim().parse::<log::LevelFilter>().ok())
-        .unwrap_or(log::LevelFilter::Info);
-    // Only one logger may be installed per process; this binary logs once.
-    let installed = log::set_logger(&STDERR_LOGGER).is_ok();
-    log::set_max_level(level);
-    if installed {
-        log::debug!("stderr logger installed level={level}");
-    }
-}
 
 /// Take the next argv slot (a flag's value) without indexing.
 fn take_value(argv: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -493,12 +460,32 @@ fn run_window_host(frames: u32) -> Result<u32, String> {
 }
 
 fn main() {
-    init_logging();
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.is_empty() {
+    if !argv.is_empty() {
+        // Before anything prints: a GUI-subsystem exe has no stdout until it
+        // borrows its parent's console.
+        plex_app::diag::attach_parent_console();
+    }
+    // The app and the two server modes keep a log file; the smoke modes are
+    // measurements whose output is their stdout/stderr alone.
+    let app = argv.is_empty();
+    let server_mode = matches!(
+        argv.first().map(String::as_str),
+        Some("--capture" | "--diagnose-servers")
+    );
+    plex_app::diag::init(plex_app::diag::Options {
+        file: app || server_mode,
+        dialog: app,
+    });
+    if app {
+        // Off the start path: on Windows it may wait on files the previous
+        // process still has mapped. An install waits for it (update::tidy).
         plex_app::update::tidy();
-        if let Err(e) = plex_app::watch::run() {
-            eprintln!("chewvy: {e}");
+        let ran = plex_app::watch::run();
+        plex_app::diag::flush();
+        if let Err(e) = ran {
+            log::error!("chewvy: {e}");
+            plex_app::diag::flush();
             std::process::exit(1);
         }
         return;

@@ -6,12 +6,24 @@ Find the symptom, then follow the steps. If a problem is not here, read
 
 ## Collect a log first
 
-Chewvy writes its log to standard error. A sign-in token never appears in a
-log line.
+Chewvy writes its log to standard error and to a log file. A sign-in token
+never appears in a log line, and every line written to the file is redacted
+once more on its way there.
 
-1. Start Chewvy from a terminal: `~/.local/bin/chewvy` on Linux.
+The log files are in:
+
+- Windows: `%LOCALAPPDATA%\chewvy\logs`
+- macOS: `~/Library/Logs/chewvy`
+- Linux: `$XDG_STATE_HOME/chewvy/logs` (usually `~/.local/state/chewvy/logs`)
+
+`chewvy.log` is the current run; `chewvy.1.log` to `chewvy.4.log` are the runs
+before it (each file is capped at 4 MiB). If Chewvy crashed, a
+`crash-<time>.txt` file next to them holds the error and a backtrace; on
+Windows a dialog names it. Set `CHEWVY_LOG_DIR` to put them somewhere else.
+
+1. Start Chewvy (from a terminal on Linux to also see the output live).
 2. For more detail, set the level: `RUST_LOG=debug ~/.local/bin/chewvy`.
-3. Attach the output to your bug report.
+3. Attach `chewvy.log` (and any crash report) to your bug report.
 
 For a problem with a Plex connection, also run:
 

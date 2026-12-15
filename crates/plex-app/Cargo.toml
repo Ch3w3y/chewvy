@@ -49,8 +49,9 @@ jiff = { workspace = true }
 # shell has no console to read an error line from. Path and signatures confirmed
 # against windows-sys-0.61.2/src/Windows/Win32/UI/WindowsAndMessaging/mod.rs.
 [target.'cfg(windows)'.dependencies]
-# Also the local UTC offset (theme_library::system), from the same crate.
-windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Time"] }
+# Also the local UTC offset (theme_library::system), and AttachConsole for the
+# GUI-subsystem build's command-line modes (diag::attach_parent_console).
+windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Time", "Win32_System_Console"] }
 
 [dev-dependencies]
 env_logger = { workspace = true }
