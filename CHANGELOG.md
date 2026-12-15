@@ -6,6 +6,15 @@ All notable changes to Chewvy are recorded here. The format follows
 
 ## [Unreleased]
 
+- Diagnostics: the Windows build no longer opens a console window (its
+  command-line modes attach to the terminal they were started from); logs also
+  go to a redacted, size-capped, rotated file, and a crash leaves a report with
+  a backtrace (and a dialog on Windows). A background worker that panics is
+  restarted, and the window says so when it cannot be.
+- Updates: leftover files are tidied off the start path, the silent installer
+  is stopped after 10 minutes, and a second update in one session no longer
+  fails on the first one's `.old` files.
+
 ## [0.4.0] - 2026-11-15
 
 ### Added
