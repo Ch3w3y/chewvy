@@ -404,7 +404,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .spawn(move || {
             // The worker sends some commands to itself, on the same channel the
             // window uses.
-            worker(&cmd_rx, &worker_ev, &self_cmd)
+            supervised_worker(&cmd_rx, &worker_ev, &self_cmd);
         })?;
     let quit = cmd_tx.clone();
     let mut ui = app::Ui::new(cmd_tx, ev_rx);
@@ -502,6 +502,48 @@ pub fn capture(path: &str, query: &str) -> Result<(), String> {
 }
 
 // ------------------------------------------------------------------ worker
+
+/// Worker restarts allowed per [`RESTART_WINDOW`] before it is given up on.
+const MAX_RESTARTS: usize = 3;
+/// See [`MAX_RESTARTS`].
+const RESTART_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// Set once the worker has been given up on; the window then says so.
+static WORKER_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the worker thread stopped for good (it kept panicking). The window
+/// also notices a closed channel; this covers the case where something else
+/// still holds a sender.
+pub(crate) fn worker_stopped() -> bool {
+    WORKER_STOPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`worker`] under [`crate::diag::supervise`]: a panic (already logged with
+/// its backtrace by the panic hook) is reported to the window and the worker
+/// starts again from its stored state; commands queued meanwhile are kept.
+/// A worker that keeps panicking is given up on, and the window shows that a
+/// restart of the app is needed instead of waiting forever.
+fn supervised_worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
+    let mut budget = crate::diag::RestartBudget::new(MAX_RESTARTS, RESTART_WINDOW);
+    let ended = crate::diag::supervise(
+        &mut budget,
+        || worker(cmds, ev, out),
+        |message, again| {
+            log::error!("worker: panicked ({message}); restarting: {again}");
+            if again {
+                let _ = ev.send(Ev::Error(
+                    "Something went wrong in the background and it was restarted. \
+                     If this keeps happening, please report it with the log file."
+                        .into(),
+                ));
+            }
+        },
+    );
+    if ended == crate::diag::Ended::GaveUp {
+        WORKER_STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+        wake();
+    }
+}
 
 fn worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
     let send = |e: Ev| {
