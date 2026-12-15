@@ -6,6 +6,12 @@ All notable changes to Chewvy are recorded here. The format follows
 
 ## [Unreleased]
 
+- Playback no longer freezes the window while mpv is busy (a network stall, a
+  seek, a decoder or audio device starting): the player's state is observed
+  and its controls are sent without waiting. A minimised window no longer
+  ends playback with "video output failed", and an item's mpv core is fully
+  shut down before the next one opens.
+
 ## [0.4.0] - 2026-11-15
 
 ### Added

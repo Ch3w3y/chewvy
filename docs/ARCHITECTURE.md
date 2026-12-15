@@ -69,12 +69,16 @@ while only the HDR window is on screen.
 - The UI thread owns the window, the GL context and the mpv core (a
   thread-local slot), so the code that draws a frame and the code that drives
   playback need no locks.
+- The UI thread never waits on the mpv core during playback: the properties
+  the controls show are observed and drained from mpv's event queue without
+  blocking, and controls are sent as async requests.
 - Network calls never run on the UI thread. A worker thread per job family
   (`watch.rs` for Plex, `sources/worker.rs` for Jellyfin, `ui/images.rs` for
   artwork) takes commands over a channel and answers with events; each answer
   wakes the event loop.
 - Destroying an mpv core can block on network teardown, so it happens off the
-  UI thread.
+  UI thread. A new item waits up to two seconds for the previous core to be
+  gone, and `player::shutdown` waits the same way at exit.
 
 ## Sources
 

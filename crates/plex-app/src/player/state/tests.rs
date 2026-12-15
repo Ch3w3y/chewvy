@@ -1,8 +1,24 @@
 use std::collections::HashMap;
 
+use plex_player::mpv_link::MpvNode;
+
 use super::{
-    clock, language_name, marker_at, track_label, MarkerKind, MarkerSpan, Snapshot, TrackKind,
+    clock, language_name, marker_at, track_label, MarkerKind, MarkerSpan, Props, Snapshot,
+    TrackKind,
 };
+
+fn map(entries: &[(&str, MpvNode)]) -> MpvNode {
+    MpvNode::Map(
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+    )
+}
+
+fn text(value: &str) -> MpvNode {
+    MpvNode::Str(value.to_owned())
+}
 
 fn getter(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     let map: HashMap<String, String> = pairs
@@ -243,4 +259,129 @@ fn a_file_with_no_such_stream_or_only_cover_art_is_not_missing_it() {
     ]);
     snapshot.refresh_from(&music, true);
     assert_eq!(snapshot.undecoded, None);
+}
+
+/// Observed values land under the same paths the snapshot reads, so the
+/// snapshot built from change events matches one built from string reads.
+#[test]
+fn observed_events_build_the_same_snapshot_as_property_reads() {
+    let mut props = Props::default();
+    props.apply("time-pos", Some(&MpvNode::Double(12.5)));
+    props.apply("duration", Some(&MpvNode::Int(100)));
+    props.apply("pause", Some(&MpvNode::Flag(true)));
+    props.apply("volume", Some(&MpvNode::Double(80.0)));
+    props.apply("sid", Some(&MpvNode::Int(2)));
+    props.apply("aid", Some(&text("no")));
+    let tracks = MpvNode::Array(vec![
+        map(&[("type", text("video")), ("id", MpvNode::Int(1))]),
+        map(&[
+            ("type", text("audio")),
+            ("id", MpvNode::Int(1)),
+            ("lang", text("eng")),
+            ("codec", text("truehd")),
+            ("demux-channel-count", MpvNode::Int(8)),
+            ("selected", MpvNode::Flag(true)),
+        ]),
+        map(&[
+            ("type", text("sub")),
+            ("id", MpvNode::Int(2)),
+            ("lang", text("fre")),
+            ("codec", text("subrip")),
+            ("forced", MpvNode::Flag(false)),
+        ]),
+    ]);
+    props.apply("track-list", Some(&tracks));
+    let chapters = MpvNode::Array(vec![
+        map(&[("time", MpvNode::Double(0.0))]),
+        map(&[
+            ("time", MpvNode::Double(60.5)),
+            ("title", text("The Heist")),
+        ]),
+    ]);
+    props.apply("chapter-list", Some(&chapters));
+    props.apply(
+        "video-params",
+        Some(&map(&[
+            ("w", MpvNode::Int(3840)),
+            ("h", MpvNode::Int(2160)),
+            ("gamma", text("pq")),
+        ])),
+    );
+
+    let mut snap = Snapshot::default();
+    snap.refresh(&props, true);
+    assert_eq!(snap.position, Some(12.5));
+    assert_eq!(snap.duration, Some(100.0));
+    assert!(snap.paused);
+    assert!((snap.volume - 80.0).abs() < f64::EPSILON);
+    let audio: Vec<_> = snap.audio_tracks().collect();
+    assert_eq!(audio.len(), 1);
+    assert_eq!(
+        audio.first().map(|t| t.label.as_str()),
+        Some("English · TrueHD 7.1")
+    );
+    // `aid` says "no", which wins over the stale per-track flag.
+    assert!(audio.iter().all(|t| !t.selected));
+    assert!(snap.subtitle_tracks().all(|t| t.selected));
+    assert_eq!(
+        snap.chapters,
+        vec![
+            (0.0, "Chapter 1".to_owned()),
+            (60.5, "The Heist".to_owned())
+        ]
+    );
+    assert_eq!(snap.video.size, Some((3840, 2160)));
+    assert_eq!(snap.video.hdr_label(), Some("HDR (PQ)"));
+}
+
+#[test]
+fn an_unavailable_property_reads_as_unknown_again() {
+    let mut props = Props::default();
+    props.apply("time-pos", Some(&MpvNode::Double(3.0)));
+    props.apply("time-pos", None);
+    let mut snap = Snapshot::default();
+    snap.refresh(&props, false);
+    assert_eq!(snap.position, None);
+}
+
+/// A new, shorter list replaces the old one whole: no entry of the longer
+/// list survives, and neighbouring names that share a prefix are untouched.
+#[test]
+fn a_new_list_leaves_nothing_of_the_old_one_behind() {
+    let mut props = Props::default();
+    let entry = |id| map(&[("type", text("audio")), ("id", MpvNode::Int(id))]);
+    props.apply(
+        "track-list",
+        Some(&MpvNode::Array(vec![entry(1), entry(2), entry(3)])),
+    );
+    props.apply("track-list-extra", Some(&text("kept")));
+    props.apply("track-list", Some(&MpvNode::Array(vec![entry(7)])));
+    assert_eq!(props.get("track-list/count").as_deref(), Some("1"));
+    assert_eq!(props.get("track-list/0/id").as_deref(), Some("7"));
+    assert_eq!(props.get("track-list/1/id"), None);
+    assert_eq!(props.get("track-list/2/type"), None);
+    assert_eq!(props.get("track-list-extra").as_deref(), Some("kept"));
+    props.apply("track-list", None);
+    assert_eq!(props.get("track-list/count"), None);
+    assert_eq!(props.get("track-list/0/id"), None);
+}
+
+#[test]
+fn flags_read_yes_or_no_and_other_nodes_are_skipped() {
+    let mut props = Props::default();
+    props.apply("mute", Some(&MpvNode::Flag(false)));
+    props.apply("eof-reached", Some(&MpvNode::Flag(true)));
+    props.apply("video-format", Some(&MpvNode::Other));
+    assert_eq!(props.get("mute").as_deref(), Some("no"));
+    assert_eq!(props.get("eof-reached").as_deref(), Some("yes"));
+    assert_eq!(props.get("video-format"), None);
+}
+
+/// The HDR window's next-episode value is user data mpv stores as given.
+#[test]
+fn the_next_episode_flag_reads_through_the_cache() {
+    let mut props = Props::default();
+    props.apply(super::super::hdr::NEXT_ASKED, Some(&text("yes")));
+    let value = props.get(super::super::hdr::NEXT_ASKED);
+    assert!(super::super::hdr::asked(value.as_deref()));
 }

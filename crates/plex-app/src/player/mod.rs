@@ -10,6 +10,12 @@
 //! window's default framebuffer, then egui paints the controls on top. Nothing
 //! is read back: the frame stays on the GPU that owns the window, so hardware
 //! decoding and GPU scaling/tone-mapping apply.
+//!
+//! The UI thread never waits on mpv's core while an item plays: the properties
+//! the controls show are observed and arrive as events drained without
+//! blocking each frame ([`Player::tick`]), and the controls are sent as async
+//! requests. A core busy with a network stall, a seek or a decoder start would
+//! otherwise freeze the window for as long as it is busy.
 
 pub mod hdr;
 mod memory;
@@ -18,6 +24,8 @@ pub mod profile;
 pub mod quality;
 pub mod request;
 mod state;
+
+mod teardown;
 
 pub use state::{
     clock, codec_name, marker_at, ChapterMark, MarkerKind, MarkerSpan, MediaFacts, NextUp,
@@ -28,15 +36,17 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use plex_core::secret::SecretString;
-use plex_player::events::{EndReason, EventKind};
+use plex_player::events::EndReason;
 use plex_player::link::PlayerLink as _;
-use plex_player::mpv_link::FfiPlayer;
+use plex_player::mpv_link::{ClientEvent, FfiPlayer};
 use plex_player::render_link::{GlFbo, RenderApi, RenderContext, RenderOptions};
 use winit::raw_window_handle::RawDisplayHandle;
 
 use crate::gl::GlutinResolver;
 use crate::together::follow::Request;
 use hdr::Output;
+use state::Props;
+use teardown::Teardowns;
 
 /// Everything the UI needs to open one item.
 pub struct PlayRequest {
@@ -121,9 +131,13 @@ impl LoadState {
 
 /// One playing item.
 pub struct Player {
-    mpv: FfiPlayer,
-    /// Created on the first window frame, on the GL thread.
+    /// Created on the first window frame, on the GL thread. Declared before
+    /// `mpv` so that even a plain drop frees it first, as `render.h:122-123`
+    /// requires ([`Player::teardown`] makes the order explicit).
     render: Option<RenderContext>,
+    mpv: FfiPlayer,
+    /// The latest value of every property in [`state::OBSERVED`].
+    props: Props,
     /// The source waits in the request until [`LoadState::Loading`].
     load: LoadState,
     repaint: egui::Context,
@@ -151,10 +165,21 @@ pub struct Player {
 
 thread_local! {
     static ACTIVE: RefCell<Option<Player>> = const { RefCell::new(None) };
+    /// Cores of stopped items still being destroyed off this thread.
+    static TEARDOWNS: RefCell<Teardowns> = const { RefCell::new(Teardowns::new()) };
 }
 
-/// `MPV_EVENT_SHUTDOWN` (`client.h`): the core is going away.
-const MPV_EVENT_SHUTDOWN: u32 = 1;
+/// Reply token for requests whose outcome only matters for the log.
+const TOKEN_ANY: u64 = 0;
+
+/// Reply token for the item's `loadfile`: its failure ends the item.
+const TOKEN_LOADFILE: u64 = 1;
+
+/// How long a new item waits for the previous item's core to finish shutting
+/// down. Two cores at once double the decoder, audio-device and VRAM load and
+/// can fight over the audio device; a core stuck on a dead stream for longer
+/// than this is left to finish on its own.
+const TEARDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the slower-changing properties (tracks, video info) are re-read.
 const SLOW_POLL: Duration = Duration::from_millis(500);
@@ -182,6 +207,7 @@ pub fn start(
     repaint: &egui::Context,
 ) -> Result<(), String> {
     stop();
+    wait_for_teardowns(TEARDOWN_WAIT);
     let player = Player::open(request, hardware, output, repaint)?;
     ACTIVE.with(|slot| *slot.borrow_mut() = Some(player));
     repaint.request_repaint();
@@ -189,12 +215,36 @@ pub fn start(
 }
 
 /// Stop and drop the playing item (no-op when nothing plays).
+///
+/// The render context is freed here, so the window's GL context must be
+/// current; the core is destroyed on a background thread.
 pub fn stop() {
-    ACTIVE.with(|slot| {
-        if let Some(player) = slot.borrow_mut().take() {
-            player.teardown();
-        }
-    });
+    // Taken out first, so the slot is not borrowed while the core goes.
+    let player = ACTIVE.with(|slot| slot.borrow_mut().take());
+    if let Some(player) = player {
+        let core = player.teardown();
+        TEARDOWNS.with(|t| t.borrow_mut().push(core));
+    }
+}
+
+/// Stop playback and wait up to `wait` for every mpv core to be destroyed.
+///
+/// For app exit: call it with the window's GL context still current, before
+/// that context goes, so the render context is freed while it can be and the
+/// process does not exit in the middle of libmpv's own shutdown.
+pub fn shutdown(wait: Duration) {
+    stop();
+    wait_for_teardowns(wait);
+}
+
+fn wait_for_teardowns(wait: Duration) {
+    let pending = TEARDOWNS.with(|t| t.borrow_mut().wait(wait));
+    if pending > 0 {
+        log::warn!(
+            "{pending} mpv core(s) still shutting down after {} ms; carrying on",
+            wait.as_millis()
+        );
+    }
 }
 
 /// `true` while an item is loaded.
@@ -238,12 +288,13 @@ pub fn render_behind(
 }
 
 impl Player {
-    /// Release this item: the render context dies here, the mpv core elsewhere.
+    /// Release this item: the render context dies here, the mpv core on the
+    /// returned background teardown.
     ///
     /// Taking the fields out is what fixes the order: the render context keeps the
     /// core alive, so `FfiPlayer::drop` defers `mpv_destroy` until that context is
-    /// released - which, left to field order, would run the destroy inline here.
-    fn teardown(self) {
+    /// released - which, done the other way round, would run the destroy inline.
+    fn teardown(self) -> teardown::Teardown {
         let Player { mpv, render, .. } = self;
         // `mpv_render_context_free` needs the window's GL context current, which
         // it always is on this thread, and it must happen before the core goes
@@ -252,14 +303,7 @@ impl Player {
         // `mpv_destroy` waits for the core to shut down and can block for seconds
         // on a stalled stream (`client.h:505-514`), so it must not run on the
         // thread that paints the window.
-        if let Err(err) = std::thread::Builder::new()
-            .name("mpv-teardown".to_owned())
-            .spawn(move || drop(mpv))
-        {
-            // `spawn` drops the closure - and the core inside it - itself when no
-            // thread could be created, so that destroy already ran here.
-            log::debug!("mpv core destroyed on this thread instead: {err}");
-        }
+        teardown::Teardown::spawn(move || drop(mpv))
     }
 
     fn open(
@@ -317,6 +361,17 @@ impl Player {
         // window frame, and a file that opens before it fails under vo=libmpv.
         mpv.initialize_link()
             .map_err(|e| format!("could not start mpv: {e}"))?;
+        let watched = state::OBSERVED
+            .iter()
+            .chain(output.is_hdr_window().then_some(&hdr::NEXT_ASKED));
+        for name in watched {
+            if let Err(e) = mpv.observe_node(name, 0) {
+                log::debug!("mpv would not report {name}: {e}");
+            }
+        }
+        // The core is idle until `loadfile`, so these synchronous calls answer
+        // at once; they stay synchronous because the item must not open
+        // without its header.
         // String lists split a plain value on commas, and a `MediaBrowser` header
         // has four. `change-list … append` adds one whole item; the `-append`
         // option suffix is CLI-only and libmpv answers it "option not found".
@@ -350,6 +405,7 @@ impl Player {
         };
         Ok(Self {
             mpv,
+            props: Props::default(),
             render: None,
             load,
             output,
@@ -402,62 +458,86 @@ impl Player {
         // context exists, so vo=libmpv never opens a file with nowhere to draw.
         if self.load.load_if_rendered(self.render.is_some()) {
             self.loading_since = Some(Instant::now());
+            // Its outcome comes back as a reply with `TOKEN_LOADFILE` (`tick`).
             if self
                 .mpv
-                .command_sync(&["loadfile", &self.request.source])
+                .command_async(TOKEN_LOADFILE, &["loadfile", &self.request.source])
                 .is_err()
             {
-                self.ended = Some(Ended::Unplayable(format!(
-                    "“{}” could not be opened",
-                    self.request.title
-                )));
+                self.ended = Some(Ended::Unplayable(self.not_opened()));
                 return;
             }
         }
         let Some(ctx) = self.render.as_mut() else {
             return;
         };
-        let (Ok(width), Ok(height)) = (i32::try_from(size[0]), i32::try_from(size[1])) else {
-            return;
-        };
         let _ = ctx.take_update();
-        let options = RenderOptions {
-            fbo: Some(GlFbo {
-                fbo: 0,
-                width,
-                height,
-                internal_format: 0,
-            }),
-            // The default framebuffer is bottom-up; never block the UI thread.
-            flip_y: true,
-            block_for_target_time: false,
-            skip_rendering: false,
+        let Some(options) = frame_options(size) else {
+            // A minimised window has no pixels: mpv is told the frame was
+            // shown so its timing carries on, and nothing is drawn.
+            let skip = RenderOptions {
+                fbo: Some(GlFbo {
+                    fbo: 0,
+                    width: 1,
+                    height: 1,
+                    internal_format: 0,
+                }),
+                flip_y: true,
+                block_for_target_time: false,
+                skip_rendering: true,
+            };
+            if let Err(e) = ctx.render(&skip) {
+                log::debug!("mpv skipped frame failed: {e}");
+            }
+            return;
         };
         if let Err(e) = ctx.render(&options) {
             self.ended = Some(Ended::Failed(format!("video output failed: {e}")));
         }
     }
 
+    fn not_opened(&self) -> String {
+        format!("“{}” could not be opened", self.request.title)
+    }
+
     /// Drain mpv's events and refresh the [`Snapshot`]; call once per UI frame.
+    ///
+    /// Never waits on mpv: every value comes from events already queued.
     pub fn tick(&mut self) {
-        while let Some(event) = self.mpv.next_event() {
-            // The HDR window's own close button and `q` shut the core down;
-            // that is the user leaving the item, as Back would be.
-            if event.kind
-                == (EventKind::Other {
-                    raw: MPV_EVENT_SHUTDOWN,
-                })
-            {
-                self.ended.get_or_insert(Ended::Stopped);
-                return;
-            }
-            if event.kind == EventKind::EndFile {
-                if let Some((EndReason::Error, code)) = event.end_file {
+        while let Some(event) = self.mpv.next_client_event() {
+            match event {
+                // The HDR window's own close button and `q` shut the core
+                // down; that is the user leaving the item, as Back would be.
+                ClientEvent::Shutdown => {
+                    self.ended.get_or_insert(Ended::Stopped);
+                    return;
+                }
+                ClientEvent::EndFile {
+                    reason: EndReason::Error,
+                    error,
+                } => {
                     self.ended = Some(Ended::Unplayable(format!(
-                        "“{}” could not be played (mpv error {code})",
+                        "“{}” could not be played (mpv error {error})",
                         self.request.title
                     )));
                 }
+                ClientEvent::Property { name, value } => {
+                    self.props.apply(&name, value.as_ref());
+                    // Each key press is one change to "yes"; setting it back
+                    // to "no" readies it for the next.
+                    if name == hdr::NEXT_ASKED && hdr::asked(self.props.get(&name).as_deref()) {
+                        self.set(hdr::NEXT_ASKED, "no");
+                        self.next_asked = true;
+                    }
+                }
+                ClientEvent::Reply { token, error } if error < 0 => {
+                    if token == TOKEN_LOADFILE {
+                        self.ended = Some(Ended::Unplayable(self.not_opened()));
+                    } else {
+                        log::debug!("mpv refused a control: error {error}");
+                    }
+                }
+                ClientEvent::EndFile { .. } | ClientEvent::Reply { .. } | ClientEvent::Other => {}
             }
         }
         let now = Instant::now();
@@ -467,11 +547,7 @@ impl Player {
         if slow {
             self.slow_poll = Some(now);
         }
-        self.snapshot.refresh(&self.mpv, slow);
-        if self.output.is_hdr_window() && hdr::asked(self.mpv.get_str(hdr::NEXT_ASKED).as_deref()) {
-            self.set(hdr::NEXT_ASKED, "no");
-            self.next_asked = true;
-        }
+        self.snapshot.refresh(&self.props, slow);
         if self.request.session.is_some() {
             self.snapshot.duration = self.request.duration.or(self.snapshot.duration);
             let origin = self.request.origin;
@@ -589,14 +665,16 @@ impl Player {
         }
     }
 
+    /// Send a control without waiting for mpv to carry it out.
     fn cmd(&self, args: &[&str]) {
-        if let Err(e) = self.mpv.command_sync(args) {
+        if let Err(e) = self.mpv.command_async(TOKEN_ANY, args) {
             log::debug!("mpv command {:?} failed: {e}", args.first());
         }
     }
 
+    /// Set a property without waiting for mpv to apply it.
     fn set(&self, name: &str, value: &str) {
-        if let Err(e) = self.mpv.set_str(name, value) {
+        if let Err(e) = self.mpv.set_str_async(TOKEN_ANY, name, value) {
             log::debug!("mpv set {name} failed: {e}");
         }
     }
@@ -819,9 +897,40 @@ impl Player {
     }
 }
 
+/// The render target for a window frame of `size` pixels, or `None` when the
+/// window has no area (minimised): libmpv rejects a 0x0 target, and that must
+/// not end playback.
+fn frame_options(size: [u32; 2]) -> Option<RenderOptions> {
+    let width = i32::try_from(size[0]).ok().filter(|w| *w > 0)?;
+    let height = i32::try_from(size[1]).ok().filter(|h| *h > 0)?;
+    Some(RenderOptions {
+        fbo: Some(GlFbo {
+            fbo: 0,
+            width,
+            height,
+            internal_format: 0,
+        }),
+        // The default framebuffer is bottom-up; never block the UI thread.
+        flip_y: true,
+        block_for_target_time: false,
+        skip_rendering: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::LoadState;
+    use super::{frame_options, LoadState};
+
+    /// A minimised window reports 0x0; that frame is skipped, never rendered.
+    #[test]
+    fn a_window_with_no_area_gets_no_render_target() {
+        assert!(frame_options([0, 0]).is_none());
+        assert!(frame_options([1920, 0]).is_none());
+        assert!(frame_options([0, 1080]).is_none());
+        assert!(frame_options([u32::MAX, 1080]).is_none());
+        let fbo = frame_options([1920, 1080]).and_then(|o| o.fbo);
+        assert_eq!(fbo.map(|f| (f.width, f.height)), Some((1920, 1080)));
+    }
 
     /// The ordering that needs no display to prove: the source must not reach
     /// mpv before the render context does, and `loadfile` must fire once.
