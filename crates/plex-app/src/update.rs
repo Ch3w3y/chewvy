@@ -302,6 +302,7 @@ impl Updater {
                 let _ = tx.send(Event::Installing(step, fraction));
                 crate::watch::wake();
             };
+            wait_for_tidy();
             let result = install::run(&kind, &package, &sums, &progress, &stage);
             if let Err(why) = &result {
                 log::warn!("update: {why}");
@@ -355,10 +356,45 @@ pub fn relaunch() {
     }
 }
 
+/// Whether a [`tidy`] is still running, and the signal that it finished.
+static TIDYING: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+/// The longest an install waits for a [`tidy`] still running.
+const TIDY_WAIT: Duration = Duration::from_secs(30);
+
 /// Remove what an earlier update left behind (Windows keeps replaced files
-/// until the process that held them has gone).
+/// until the process that held them has gone), on a thread of its own: a
+/// slow disk or a virus scanner holding an `.old` file must not keep the
+/// window from opening. An install started meanwhile waits for it, so it
+/// cannot delete a download that is under way.
 pub fn tidy() {
-    install::tidy(&install::detect());
+    if let Ok(mut busy) = TIDYING.0.lock() {
+        *busy = true;
+    }
+    let done = || {
+        if let Ok(mut busy) = TIDYING.0.lock() {
+            *busy = false;
+        }
+        TIDYING.1.notify_all();
+    };
+    let job = move || {
+        install::tidy(&install::detect());
+        done();
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("update-tidy".into())
+        .spawn(job)
+    {
+        log::warn!("update: could not start update-tidy: {e}");
+        done();
+    }
+}
+
+/// Wait (bounded) for a [`tidy`] still running.
+fn wait_for_tidy() {
+    let Ok(busy) = TIDYING.0.lock() else {
+        return;
+    };
+    let _ = TIDYING.1.wait_timeout_while(busy, TIDY_WAIT, |busy| *busy);
 }
 
 fn spawn(name: &str, job: impl FnOnce() + Send + 'static) {

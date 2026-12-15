@@ -353,3 +353,36 @@ fn results_are_headed_by_the_query_they_answer() {
     );
     assert!(!texts.iter().any(|t| t.contains("dune 2")), "{texts:?}");
 }
+
+#[test]
+fn a_closed_answer_channel_is_noticed_after_queued_answers_apply() {
+    let (cmd, _cmd_rx) = mpsc::channel();
+    let (ev_tx, ev) = mpsc::channel();
+    let mut ui = Ui::new(cmd, ev);
+    let _ = ev_tx.send(Ev::Status("Finding your servers…".into()));
+    drop(ev_tx);
+    assert!(!ui.worker_lost());
+    ui.drain_events();
+    assert_eq!(ui.status, "Finding your servers…");
+    assert!(ui.worker_lost());
+}
+
+#[test]
+fn a_live_worker_is_not_reported_lost() {
+    let (cmd, _cmd_rx) = mpsc::channel();
+    let (_ev_tx, ev) = mpsc::channel();
+    let mut ui = Ui::new(cmd, ev);
+    ui.drain_events();
+    ui.send(Cmd::Home);
+    assert!(!ui.worker_lost());
+}
+
+#[test]
+fn a_command_nobody_receives_marks_the_worker_lost() {
+    let (cmd, cmd_rx) = mpsc::channel();
+    let (_ev_tx, ev) = mpsc::channel();
+    let ui = Ui::new(cmd, ev);
+    drop(cmd_rx);
+    ui.send(Cmd::Home);
+    assert!(ui.worker_lost());
+}

@@ -90,3 +90,7 @@ pub mod watch;
 /// In-app updates from the project's GitHub releases: the check, the verified
 /// download and the per-platform install.
 pub mod update;
+
+/// Diagnostics: the redacted, rotated log file, the panic hook and crash
+/// reports, the worker supervisor and the Windows console attach.
+pub mod diag;

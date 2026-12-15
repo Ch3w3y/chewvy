@@ -5,10 +5,12 @@
 //!   goes away under it.
 //! * **Windows**: Windows lets a running program's files be renamed but not
 //!   overwritten. The installer case moves this install's programs and
-//!   libraries aside to `*.old` and runs the new installer silently, while the
-//!   app keeps running; the zip case moves each file it replaces aside and
-//!   copies the new one in. Either way a failure puts the old files back, and
-//!   the next start removes the `*.old` files.
+//!   libraries aside to `*.<unique>.old` and runs the new installer silently,
+//!   while the app keeps running; the zip case moves each file it replaces
+//!   aside and copies the new one in. Either way a failure puts the old files
+//!   back, and the next start removes every `*.old` file. The names are unique
+//!   so a second update in one session does not collide with the first one's
+//!   `.old` files, which this process still has mapped.
 //! * **macOS**: the disk image is attached, its app copied beside this one and
 //!   swapped in by renaming.
 
@@ -24,6 +26,11 @@ const PROGRESS_STEP: u64 = 512 * 1024;
 const DOWNLOAD_TIME: Duration = Duration::from_secs(2 * 60 * 60);
 /// The AppImage's download, beside the AppImage it replaces.
 const APPIMAGE_PART: &str = ".chewvy-update.part";
+/// The longest the silent installer may run before it is stopped and the
+/// old files are put back. A normal install takes well under a minute.
+const INSTALLER_TIME: Duration = Duration::from_secs(10 * 60);
+/// The longest a helper program (tar, hdiutil, ditto) may run.
+const HELPER_TIME: Duration = Duration::from_secs(10 * 60);
 
 /// How this process was installed.
 pub(super) fn detect() -> Kind {
@@ -265,7 +272,7 @@ fn replace_portable(zip: &Path, dir: &Path, stage: Stage<'_>) -> Result<(), Stri
     let mut unzip = std::process::Command::new(tar);
     unzip.arg("-xf").arg(zip).arg("-C").arg(&unpacked);
     hide_console(&mut unzip);
-    command(&mut unzip, "unpack the update")?;
+    command(&mut unzip, "unpack the update", HELPER_TIME)?;
     let mut moved = Vec::new();
     let result = (|| {
         let entries: Vec<_> = std::fs::read_dir(&unpacked)
@@ -315,7 +322,7 @@ fn run_installer(setup: &Path, dir: &Path, stage: Stage<'_>) -> Result<(), Strin
         let mut install = std::process::Command::new(setup);
         install.arg("/S");
         install_dir_arg(&mut install, dir);
-        command(&mut install, "run the installer")?;
+        command(&mut install, "run the installer", INSTALLER_TIME)?;
         if dir.join("chewvy.exe").is_file() {
             Ok(())
         } else {
@@ -350,16 +357,34 @@ fn install_dir_arg(cmd: &mut std::process::Command, dir: &Path) {
     let _ = (cmd, dir);
 }
 
-/// Rename `path` to `path.old`, which Windows allows for a file in use.
-/// Answers both, for [`put_back`].
+/// Rename `path` to a unique `path.<tag>.old`, which Windows allows for a
+/// file in use. Answers both, for [`put_back`].
 fn move_aside(path: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let mut old = path.as_os_str().to_owned();
-    old.push(".old");
-    let old = PathBuf::from(old);
+    let old = old_path(path, &unique_tag());
     let _ = std::fs::remove_file(&old);
     std::fs::rename(path, &old)
         .map_err(|e| format!("Could not move {} aside: {e}", path.display()))?;
     Ok((path.to_owned(), old))
+}
+
+/// `path` with `.<tag>.old` appended: still an `old` extension, which is what
+/// [`tidy`] looks for.
+pub(super) fn old_path(path: &Path, tag: &str) -> PathBuf {
+    let mut old = path.as_os_str().to_owned();
+    old.push(format!(".{tag}.old"));
+    PathBuf::from(old)
+}
+
+/// A tag no earlier `move_aside` of this or another process used: the time,
+/// this process and a counter.
+pub(super) fn unique_tag() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{millis}-{}-{n}", std::process::id())
 }
 
 /// Undo [`move_aside`], so a half-done update still starts as before.
@@ -390,6 +415,7 @@ fn replace_bundle(dmg: &Path, bundle: &Path, stage: Stage<'_>) -> Result<(), Str
             .arg(&mount)
             .arg(dmg),
         "open the disk image",
+        HELPER_TIME,
     )?;
     let fresh = parent.join(".Chewvy-update.app");
     let copied = (|| {
@@ -405,12 +431,16 @@ fn replace_bundle(dmg: &Path, bundle: &Path, stage: Stage<'_>) -> Result<(), Str
         command(
             std::process::Command::new("ditto").arg(&source).arg(&fresh),
             "copy the new app",
+            HELPER_TIME,
         )
     })();
-    let _ = std::process::Command::new("hdiutil")
-        .arg("detach")
-        .arg(&mount)
-        .status();
+    let _ = command(
+        std::process::Command::new("hdiutil")
+            .arg("detach")
+            .arg(&mount),
+        "close the disk image",
+        HELPER_TIME,
+    );
     let _ = std::fs::remove_file(dmg);
     if let Err(why) = copied {
         let _ = std::fs::remove_dir_all(&fresh);
@@ -429,12 +459,38 @@ fn replace_bundle(dmg: &Path, bundle: &Path, stage: Stage<'_>) -> Result<(), Str
     Ok(())
 }
 
-/// Run `cmd` to its end; `what` names it for the error.
-fn command(cmd: &mut std::process::Command, what: &str) -> Result<(), String> {
-    match cmd.status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("Could not {what} ({status})")),
-        Err(e) => Err(format!("Could not {what}: {e}")),
+/// Run `cmd` to its end, but for no longer than `limit`: a helper that hangs
+/// (an installer waiting on a dialog nobody can see) is killed and reported
+/// rather than leaving the install spinning forever. `what` names it for the
+/// error.
+pub(super) fn command(
+    cmd: &mut std::process::Command,
+    what: &str,
+    limit: Duration,
+) -> Result<(), String> {
+    let mut child = cmd.spawn().map_err(|e| format!("Could not {what}: {e}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("Could not {what} ({status})")),
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                log::warn!("update: stopped after {}s: {what}", limit.as_secs());
+                return Err(format!(
+                    "Could not {what}: it did not finish within {} minutes",
+                    limit.as_secs().div_ceil(60)
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("Could not {what}: {e}"));
+            }
+        }
     }
 }
 
@@ -475,6 +531,25 @@ pub(super) fn relaunch(kind: &Kind) -> Result<(), std::io::Error> {
     cmd.spawn().map(drop)
 }
 
+/// Remove every `*.old` file in `dir`, whatever tag [`move_aside`] gave it.
+/// One still mapped by a process that has not finished closing stays until
+/// the next start.
+pub(super) fn remove_old_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("old"))
+            && path.is_file()
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// Remove what an update of `kind` left behind.
 pub(super) fn tidy(kind: &Kind) {
     match kind {
@@ -483,16 +558,7 @@ pub(super) fn tidy(kind: &Kind) {
                 let _ = std::fs::remove_file(dir.join(APPIMAGE_PART));
             }
         }
-        Kind::Installer(dir) | Kind::Portable(dir) => {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                if entry.path().extension().is_some_and(|ext| ext == "old") {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
+        Kind::Installer(dir) | Kind::Portable(dir) => remove_old_files(dir),
         Kind::Bundle(bundle) => {
             if let Some(parent) = bundle.parent() {
                 let _ = std::fs::remove_dir_all(parent.join(".Chewvy-old.app"));

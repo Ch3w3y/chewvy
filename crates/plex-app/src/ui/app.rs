@@ -5,7 +5,8 @@
 //! back. The rail ([`crate::ui::rail`]) is the only navigation surface, so a
 //! screen change is always a rail entry plus its place in [`History`].
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::cell::Cell;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
 use plex_core::library::{Hub, SortOption};
@@ -69,6 +70,11 @@ pub(crate) const BACK_ROW: f32 = 72.0;
 pub struct Ui {
     cmd: Sender<Cmd>,
     ev: Receiver<Ev>,
+    /// The worker thread is gone (its channel closed, or it was given up on
+    /// after panicking): nothing sent will be answered, so the window says a
+    /// restart is needed rather than showing "Loading…" forever. A `Cell`
+    /// because [`Ui::send`] notices it through `&self`.
+    worker_lost: Cell<bool>,
     screen: Screen,
     status: String,
     error: Option<String>,
@@ -163,6 +169,7 @@ impl Ui {
         Self {
             cmd,
             ev,
+            worker_lost: Cell::new(false),
             screen: Screen::Starting,
             status: "Starting…".into(),
             error: None,
@@ -209,7 +216,63 @@ impl Ui {
     }
 
     fn send(&self, cmd: Cmd) {
-        let _ = self.cmd.send(cmd);
+        if self.cmd.send(cmd).is_err() {
+            self.lose_worker();
+        }
+    }
+
+    /// Note, once, that the worker no longer answers.
+    fn lose_worker(&self) {
+        if !self.worker_lost.replace(true) {
+            log::error!("ui: the background worker stopped; commands are no longer answered");
+        }
+    }
+
+    /// Apply every answer waiting, and notice a worker that has gone.
+    fn drain_events(&mut self) {
+        loop {
+            match self.ev.try_recv() {
+                Ok(ev) => self.apply(ev),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.lose_worker();
+                    break;
+                }
+            }
+        }
+        if crate::watch::worker_stopped() {
+            self.lose_worker();
+        }
+    }
+
+    /// Whether the worker thread is gone for this run.
+    pub(crate) fn worker_lost(&self) -> bool {
+        self.worker_lost.get()
+    }
+
+    /// The notice over every screen once the worker is gone.
+    fn worker_lost_notice(&self, ctx: &egui::Context) {
+        if !self.worker_lost() {
+            return;
+        }
+        let palette = theme::palette();
+        egui::Area::new(egui::Id::new("worker-lost"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.colored_label(
+                        palette.danger,
+                        "Chewvy's background task stopped unexpectedly, so servers \
+                         will not answer until the app is restarted. Please close \
+                         and reopen Chewvy.",
+                    );
+                    if let Some(dir) = crate::diag::log_dir() {
+                        ui.label(format!("Details are in the log at {}", dir.display()));
+                    }
+                });
+            });
     }
 
     fn apply(&mut self, ev: Ev) {
@@ -401,9 +464,7 @@ impl Ui {
     }
 
     pub(crate) fn draw(&mut self, root: &mut egui::Ui) {
-        while let Ok(ev) = self.ev.try_recv() {
-            self.apply(ev);
-        }
+        self.drain_events();
         // Background threads wake the window when they have something; no
         // timer redraws an idle screen.
         crate::watch::register_window(root.ctx());
@@ -435,6 +496,9 @@ impl Ui {
         }
         self.update_at_start();
         self.together_frame(root.ctx());
+        // Over every screen, playback included: the player itself keeps
+        // working, but nothing that asks a server will.
+        self.worker_lost_notice(root.ctx());
         // A playing item owns the window: no rail, no status strip, only the
         // video behind and its controls on top.
         if player::is_active() {
