@@ -19,6 +19,7 @@
 
 pub mod hdr;
 mod memory;
+pub mod options;
 pub mod prefs;
 pub mod profile;
 pub mod quality;
@@ -193,8 +194,8 @@ const UNDECODED_POLLS: u8 = 2;
 /// per segment, without ever reporting an error.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Start playing `request`, replacing whatever was playing; `hardware` is the
-/// Settings choice for hardware decoding (`hwdec=auto-safe`, else `no`), and
+/// Start playing `request`, replacing whatever was playing; `video` is the
+/// Settings choice of decoding and picture quality ([`options::Video`]), and
 /// `output` says whether the picture is drawn here or in the HDR window.
 ///
 /// # Errors
@@ -202,13 +203,13 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// User-safe text when libmpv cannot be created or refuses an option.
 pub fn start(
     request: PlayRequest,
-    hardware: bool,
+    video: options::Video,
     output: Output,
     repaint: &egui::Context,
 ) -> Result<(), String> {
     stop();
     wait_for_teardowns(TEARDOWN_WAIT);
-    let player = Player::open(request, hardware, output, repaint)?;
+    let player = Player::open(request, video, output, repaint)?;
     ACTIVE.with(|slot| *slot.borrow_mut() = Some(player));
     repaint.request_repaint();
     Ok(())
@@ -308,51 +309,19 @@ impl Player {
 
     fn open(
         request: PlayRequest,
-        hardware: bool,
+        video: options::Video,
         output: Output,
         repaint: &egui::Context,
     ) -> Result<Self, String> {
         let mut mpv = FfiPlayer::new(None).map_err(|e| format!("could not start mpv: {e}"))?;
         let start = request.start.map(|secs| format!("{secs:.3}"));
-        let mut options: Vec<(&str, &str)> = vec![
-            ("profile", "high-quality"),
-            ("hwdec", if hardware { "auto-safe" } else { "no" }),
-            // mpv's default pool holds 6 spare decoded frames: at 4K 10-bit
-            // that is ~290 MiB of VRAM measured on NVDEC for no visible gain.
-            ("hwdec-extra-frames", "3"),
-            ("keep-open", "yes"),
-            ("idle", "yes"),
-            ("osc", "no"),
-            ("osd-level", "0"),
-            ("input-default-bindings", "no"),
-            ("input-vo-keyboard", "no"),
-            ("ytdl", "no"),
-            ("cache", "yes"),
-            // Read-ahead held in RAM: ~17 s of an 80 Mbps 4K remux, plenty
-            // over a LAN; the seek-back cache is kept small for the same reason.
-            ("demuxer-max-bytes", "128MiB"),
-            ("demuxer-max-back-bytes", "32MiB"),
-            ("demuxer-readahead-secs", "30"),
-            ("volume-max", "150"),
-            ("tone-mapping", "auto"),
-            ("hdr-compute-peak", "auto"),
-            ("sub-auto", "fuzzy"),
-            ("sub-font-size", "44"),
-            ("sub-border-size", "2.5"),
-            ("sub-shadow-offset", "1"),
-            ("audio-client-name", "Chewvy"),
-            // With no sound device mpv would drop the audio track, which is
-            // also what it does to audio it cannot decode; this keeps the two
-            // apart and lets the picture play either way.
-            ("audio-fallback-to-null", "yes"),
-            ("title", &request.title),
-        ];
-        // Last, so the HDR window's choices override the embedded defaults above.
-        options.extend(output.options());
-        if let Some(secs) = &start {
-            options.push(("start", secs));
-        }
-        options.extend(prefs::get().properties());
+        let options = options::list(
+            video,
+            output,
+            prefs::get(),
+            &request.title,
+            start.as_deref(),
+        );
         for (name, value) in options {
             mpv.set_option(name, value)
                 .map_err(|e| format!("mpv rejected option {name}: {e}"))?;

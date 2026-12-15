@@ -25,12 +25,7 @@ impl Ui {
         // A new item starts its own reporting: the first position the player
         // reaches is the report that tells a server the item began.
         self.progress_at = None;
-        match player::start(
-            request,
-            self.settings.hardware_decoding,
-            self.hdr.output,
-            ctx,
-        ) {
+        match player::start(request, self.settings.video(), self.hdr.output, ctx) {
             Ok(()) => {
                 self.overlay = Some(Overlay::default());
                 self.status.clear();

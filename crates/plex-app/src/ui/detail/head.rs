@@ -59,7 +59,7 @@ pub fn show(
     let scrolled = ui.clip_rect().top() - ui.min_rect().top();
     let art_rect = bleed::rect(window, window.top() - scrolled, ART_HEIGHT);
     let backdrop_art = backdrop(item);
-    let texture = artwork.texture(
+    let texture = artwork.hero_texture(
         backdrop_art.as_deref(),
         art_rect.width() as u32,
         art_rect.height() as u32,

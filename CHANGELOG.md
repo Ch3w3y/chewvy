@@ -23,6 +23,16 @@ All notable changes to Chewvy are recorded here. The format follows
   hardware-accelerated OpenGL configuration, asks for a robust context, and
   `chewvy.exe` asks hybrid-graphics laptops for the discrete GPU.
 
+### Changed
+
+- Settings > Playback has a Video quality choice (Low, Balanced, High). The
+  new default, Balanced, drops mpv's high-quality profile and its
+  high-precision passes, which took up to a few hundred MiB of graphics
+  memory at 4K; High keeps it. Decoding is now Auto, Hardware copy-back or
+  Software, and the earlier on/off switch carries over. Fewer spare decoder
+  frames, a smaller artwork budget and narrower artwork fetches also cut
+  graphics memory use.
+
 ## [0.4.0] - 2026-11-15
 
 ### Added

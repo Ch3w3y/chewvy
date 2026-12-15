@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::os::unix::fs::PermissionsExt as _;
 
 use super::*;
+use crate::player::options::{Decoding, VideoQuality};
 use crate::theme_art::ThemeId;
 
 /// A config dir of its own for one test, removed when the test ends.
@@ -33,7 +34,8 @@ impl Drop for Dir {
 fn the_app_starts_with_progress_sync_off_and_medium_posters() {
     let settings = Settings::default();
     assert!(!settings.progress_sync);
-    assert!(settings.hardware_decoding);
+    assert_eq!(settings.decoding, Decoding::Auto);
+    assert_eq!(settings.video_quality, VideoQuality::Balanced);
     assert_eq!(settings.poster_size, PosterSize::Medium);
     assert_eq!(
         PosterSize::ALL,
@@ -47,7 +49,8 @@ fn a_written_settings_file_reads_back_with_its_modes() {
     let dir = Dir::new("round-trip");
     let wanted = Settings {
         progress_sync: true,
-        hardware_decoding: false,
+        decoding: Decoding::CopyBack,
+        video_quality: VideoQuality::High,
         poster_size: PosterSize::Large,
         hdr_auto: true,
         hdr_fullscreen: false,
@@ -99,7 +102,56 @@ fn a_file_naming_only_one_field_leaves_the_others_at_their_defaults() {
     let settings = load_from(&dir.0);
     assert_eq!(settings.poster_size, PosterSize::Small);
     assert!(!settings.progress_sync);
-    assert!(settings.hardware_decoding);
+    assert_eq!(settings.decoding, Decoding::Auto);
+    assert_eq!(settings.video_quality, VideoQuality::Balanced);
+}
+
+/// A file from before the three-way choice keeps what its switch said.
+#[test]
+fn an_older_hardware_decoding_switch_becomes_the_matching_choice() {
+    let dir = Dir::new("migrate");
+    for (json, wanted) in [
+        (r#"{"hardware_decoding":false}"#, Decoding::Software),
+        (r#"{"hardware_decoding":true}"#, Decoding::Auto),
+        // The newer field wins over the older one it replaced.
+        (
+            r#"{"hardware_decoding":true,"decoding":"copy_back"}"#,
+            Decoding::CopyBack,
+        ),
+    ] {
+        std::fs::write(dir.0.join(FILE), json).unwrap_or_else(|e| panic!("settings test io: {e}"));
+        assert_eq!(load_from(&dir.0).decoding, wanted, "{json}");
+    }
+}
+
+/// A file this version writes still reads sensibly in an older one, which
+/// knows only the switch.
+#[test]
+fn the_older_switch_is_still_written_beside_the_choice() {
+    let dir = Dir::new("downgrade");
+    for (decoding, hardware) in [
+        (Decoding::Auto, true),
+        (Decoding::CopyBack, true),
+        (Decoding::Software, false),
+    ] {
+        save_to(
+            &dir.0,
+            Settings {
+                decoding,
+                ..Settings::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("settings test io: {e}"));
+        let text = std::fs::read_to_string(dir.0.join(FILE))
+            .unwrap_or_else(|e| panic!("settings test io: {e}"));
+        let json: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("settings test json: {e}"));
+        let written = json
+            .get("hardware_decoding")
+            .and_then(serde_json::Value::as_bool);
+        assert_eq!(written, Some(hardware), "{text}");
+        assert_eq!(load_from(&dir.0).decoding, decoding);
+    }
 }
 
 #[test]

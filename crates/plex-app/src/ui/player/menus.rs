@@ -236,7 +236,10 @@ fn picture(ui: &mut egui::Ui, ov: &mut Overlay, p: &Player) {
     }
     let mut sticky = prefs::get();
     toggle(ui, &mut sticky.deinterlace, "Deinterlace");
-    toggle(ui, &mut sticky.smooth, "Smooth motion");
+    if controls::switch_row(ui, "Smooth motion", Some(prefs::SMOOTH_NOTE), sticky.smooth).clicked()
+    {
+        sticky.smooth = !sticky.smooth;
+    }
     remember(p, sticky);
 }
 

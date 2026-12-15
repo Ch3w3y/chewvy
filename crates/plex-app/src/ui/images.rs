@@ -39,13 +39,22 @@ pub const POSTER: [u16; 2] = [60, 90];
 /// Textures one [`Artwork`] holds before the least-recently-used is freed.
 pub const MAX_TEXTURES: usize = 400;
 /// GPU bytes the held textures may take, mip levels included: a full 4K screen
-/// of artwork is ~45 MiB, so this keeps several screens without thrashing.
-pub const TEXTURE_BUDGET: usize = 160 * 1024 * 1024;
+/// of artwork is ~45 MiB, so this keeps a couple of screens without thrashing
+/// while leaving the video, which shares the card, room for its own frames.
+pub const TEXTURE_BUDGET: usize = 128 * 1024 * 1024;
 /// Fetched widths snap up to this many pixels, so a window resize does not ask
 /// for a fresh copy of every image.
 const SIZE_STEP: f32 = 64.0;
-/// The widest image ever asked for.
-const MAX_FETCH_WIDTH: f32 = 3840.0;
+/// The widest card, poster or thumbnail ever asked for: none is drawn wider
+/// than a 1280-point column at 2x, and a 4K-wide texture with its mips is
+/// ~45 MiB of the budget for one picture.
+const MAX_FETCH_WIDTH: f32 = 2560.0;
+/// The widest hero backdrop ever asked for; below that, a hero is asked for at
+/// no more than the window's own width in pixels ([`Artwork::hero_texture`]).
+const MAX_HERO_WIDTH: f32 = 3840.0;
+/// Marks a hero's cache key: it is fetched at the size it is drawn, so its
+/// texture goes up without mipmaps, which would only add a third to it.
+const HERO_SUFFIX: &str = "-hero";
 /// Beyond this ratio of the requested size to the answer size the answer is
 /// smaller than the request, so it is scaled up on a worker thread; at exactly
 /// the requested size there is nothing to do.
@@ -102,12 +111,15 @@ pub fn cache_key(request_path: &str, width: u32, height: u32) -> String {
 }
 
 /// The pixel size fetched for art drawn `width`×`height` points on a display of
-/// `scale` pixels per point: the width snaps up to [`SIZE_STEP`] and the height
-/// keeps the asked aspect.
+/// `scale` pixels per point, no wider than `max_width` pixels: the width snaps
+/// up to [`SIZE_STEP`] and the height keeps the asked aspect.
 #[must_use]
-pub fn fetch_size(width: u32, height: u32, scale: f32) -> [u32; 2] {
-    let want = (width as f32 * scale).clamp(SIZE_STEP, MAX_FETCH_WIDTH);
-    let px = ((want / SIZE_STEP).ceil() * SIZE_STEP).min(MAX_FETCH_WIDTH);
+pub fn fetch_size(width: u32, height: u32, scale: f32, max_width: f32) -> [u32; 2] {
+    // `clamp` would panic on a cap under its floor (or NaN); `max` maps both
+    // to the floor.
+    let cap = max_width.max(SIZE_STEP);
+    let want = (width as f32 * scale).clamp(SIZE_STEP, cap);
+    let px = ((want / SIZE_STEP).ceil() * SIZE_STEP).min(cap);
     let aspect = height as f32 / width.max(1) as f32;
     [px as u32, (px * aspect).round().max(1.0) as u32]
 }
@@ -238,6 +250,9 @@ pub struct Artwork {
     workers: Vec<JoinHandle<()>>,
     /// Physical pixels per point, read each frame in [`Artwork::drain`].
     scale: f32,
+    /// The window's width in physical pixels, read with [`Artwork::scale`];
+    /// zero until the first frame.
+    window_px: f32,
     /// The dims of each background texture, by its key.
     backdrops: HashMap<String, theme::Backdrop>,
 }
@@ -272,6 +287,7 @@ impl Artwork {
             generation: 0,
             failed: HashMap::new(),
             scale: 1.0,
+            window_px: 0.0,
             retry_base: RETRY_BASE,
             workers,
             backdrops: HashMap::new(),
@@ -318,6 +334,7 @@ impl Artwork {
     /// re-requested on every frame a row is visible.
     pub fn drain(&mut self, ctx: &Context) {
         self.scale = ctx.pixels_per_point().max(1.0);
+        self.window_px = ctx.content_rect().width() * ctx.pixels_per_point();
         while let Ok(outcome) = self.done.try_recv() {
             if outcome.gen != self.generation {
                 continue; // finished after its server was left: never painted
@@ -329,7 +346,12 @@ impl Artwork {
                         [frame.width, frame.height],
                         &frame.rgba,
                     );
-                    let handle = ctx.load_texture(outcome.key.clone(), image, ART_TEXTURE);
+                    let options = if outcome.key.ends_with(HERO_SUFFIX) {
+                        TextureOptions::LINEAR
+                    } else {
+                        ART_TEXTURE
+                    };
+                    let handle = ctx.load_texture(outcome.key.clone(), image, options);
                     self.failed.remove(&outcome.key);
                     if let Some(backdrop) = frame.backdrop {
                         self.backdrops.insert(outcome.key.clone(), backdrop);
@@ -409,9 +431,29 @@ impl Artwork {
         width: u32,
         height: u32,
     ) -> Option<(egui::TextureId, Vec2)> {
-        let [width, height] = fetch_size(width, height, self.scale);
+        let [width, height] = fetch_size(width, height, self.scale, MAX_FETCH_WIDTH);
         let (key, path) = thumb.and_then(|thumb| request_for(thumb, width, height))?;
         self.enqueue(key.clone(), path.clone(), [width, height]);
+        self.textures
+            .get(&key)
+            .map(|handle| (handle.id(), handle.size_vec2()))
+    }
+
+    /// [`Artwork::texture`] for a backdrop drawn across the window (the home
+    /// hero, a detail page's header): fetched no wider than the window in
+    /// pixels, up to [`MAX_HERO_WIDTH`], and held without mipmaps since it is
+    /// drawn at the size it was fetched.
+    pub fn hero_texture(
+        &mut self,
+        thumb: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> Option<(egui::TextureId, Vec2)> {
+        let cap = hero_cap(self.window_px);
+        let [width, height] = fetch_size(width, height, self.scale, cap);
+        let (key, path) = thumb.and_then(|thumb| request_for(thumb, width, height))?;
+        let key = format!("{key}{HERO_SUFFIX}");
+        self.enqueue(key.clone(), path, [width, height]);
         self.textures
             .get(&key)
             .map(|handle| (handle.id(), handle.size_vec2()))
@@ -457,6 +499,16 @@ impl Artwork {
         let backdrop = *self.backdrops.get(&key)?;
         let handle = self.textures.get(&key)?;
         Some((handle.id(), handle.size_vec2(), backdrop))
+    }
+}
+
+/// The widest a hero is fetched for a window `window_px` physical pixels wide:
+/// [`MAX_HERO_WIDTH`] until a frame has reported the window's size.
+fn hero_cap(window_px: f32) -> f32 {
+    if window_px >= SIZE_STEP {
+        window_px.min(MAX_HERO_WIDTH)
+    } else {
+        MAX_HERO_WIDTH
     }
 }
 

@@ -294,11 +294,28 @@ fn the_byte_budget_frees_the_oldest_textures_first() {
 
 #[test]
 fn fetch_sizes_follow_the_display_density_in_steps() {
-    use super::fetch_size;
-    assert_eq!(fetch_size(160, 240, 1.0), [192, 288]);
-    assert_eq!(fetch_size(160, 240, 1.5), [256, 384]);
-    assert_eq!(fetch_size(1600, 900, 2.0), [3200, 1800]);
-    assert_eq!(fetch_size(4000, 2250, 2.0)[0], 3840, "capped");
+    use super::{fetch_size, MAX_FETCH_WIDTH, MAX_HERO_WIDTH};
+    assert_eq!(fetch_size(160, 240, 1.0, MAX_FETCH_WIDTH), [192, 288]);
+    assert_eq!(fetch_size(160, 240, 1.5, MAX_FETCH_WIDTH), [256, 384]);
+    assert_eq!(fetch_size(1600, 900, 2.0, MAX_HERO_WIDTH), [3200, 1800]);
+    assert_eq!(
+        fetch_size(4000, 2250, 2.0, MAX_HERO_WIDTH)[0],
+        3840,
+        "capped"
+    );
+}
+
+#[test]
+fn cards_stop_at_2560_and_heroes_at_the_window_width() {
+    use super::{fetch_size, hero_cap, MAX_FETCH_WIDTH};
+    assert_eq!(fetch_size(1600, 900, 2.0, MAX_FETCH_WIDTH), [2560, 1440]);
+    // A 1366-pixel window: the hero is asked at its width, not the next step.
+    assert_eq!(fetch_size(1366, 400, 1.0, hero_cap(1366.0))[0], 1366);
+    assert_eq!(hero_cap(7680.0), 3840.0);
+    assert_eq!(hero_cap(0.0), 3840.0, "before the first frame");
+    // A cap under the smallest step never panics.
+    assert_eq!(fetch_size(10, 10, 1.0, 0.0), [64, 64]);
+    assert_eq!(fetch_size(10, 10, 1.0, f32::NAN)[0], 64);
 }
 
 #[test]
