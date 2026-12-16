@@ -16,6 +16,13 @@ All notable changes to Chewvy are recorded here. The format follows
 - The season showing on a show's page keeps the keyboard focus when it is
   chosen, and season chips, episode rows, cast and the links above a title
   show the focus ring on themselves.
+- Tab now starts in the page instead of on the window's minimise button, and
+  a page opened with Enter puts the focus on its Play or Resume button.
+- The mouse wheel scrolls the page over its side gutters too, where it did
+  nothing before.
+- On very wide windows (21:9, 32:9) the page's content stops at 2400 points
+  wide and stays centred, and Settings and Sources centre their column from
+  1800 points.
 
 - Windows: a PC without the Vulkan runtime (a virtual machine, a Remote
   Desktop session, an old integrated GPU) no longer fails to start with only
@@ -118,6 +125,17 @@ All notable changes to Chewvy are recorded here. The format follows
   key is held.
 - `+` and `-` change the volume in the player; Backspace, a keyboard's or
   remote's Back key and the mouse's back button leave it as Escape does.
+- Settings > Interface: an Interface size (80% to 200% of the system's own
+  scale, remembered; Ctrl + plus, Ctrl + minus and Ctrl + 0 step the same
+  setting) and a Layout choice, Desktop or TV. The TV layout draws the screen
+  1280x720 points whatever the television's pixels and scale, keeps text and
+  controls inside a 5% overscan-safe margin, goes full screen without window
+  buttons (Quit is in Settings) and uses the icon rail. F10 switches layouts
+  on any screen; `--tv` or `CHEWVY_LAYOUT=tv|desktop` picks one for a run
+  without storing it. Going full screen on an unscaled 4K display offers the
+  TV layout once.
+- Below 1100 points wide the sidebar is a strip of icons (Search, Home, one
+  menu per server, Settings) with a button that widens it back.
 
 - A Windows CI job (GitHub-hosted) runs clippy and the unit and integration
   tests on Windows itself, so Credential Manager, the log folders, the

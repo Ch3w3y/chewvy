@@ -464,3 +464,68 @@ fn closing_the_window_reports_where_the_item_stopped() {
     ui.closed();
     assert!(cmds.try_iter().next().is_none(), "reported once");
 }
+
+/// Run `frames` frames of a page holding one button, the shell's end of frame
+/// after it, pressing Tab `tabs` times from the second frame on, and answer
+/// the button's id and the id egui's focus is on at the end.
+fn tab_through(tabs: usize, chrome_first: bool) -> (egui::Id, Option<egui::Id>) {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut shell = ui_without_worker();
+    let mut button = egui::Id::NULL;
+    for frame in 0..tabs + 3 {
+        let events = if (1..=tabs).contains(&frame) {
+            [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: Some(egui::Key::Tab),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |root| {
+            if chrome_first {
+                crate::ui::chrome::controls(root.ctx(), true);
+            }
+            egui::CentralPanel::default().show(root, |ui| {
+                button =
+                    crate::ui::controls::Button::new(crate::ui::controls::Kind::Secondary, "Page")
+                        .show(ui)
+                        .id;
+            });
+            if !chrome_first {
+                shell.finish_frame(root.ctx());
+            }
+        });
+        output.textures_delta.clear();
+    }
+    (button, ctx.memory(|m| m.focused()))
+}
+
+/// The window buttons come after the page in the Tab order: drawn first, they
+/// took the first three presses on every screen, one Enter from closing the app.
+#[test]
+fn the_first_tab_lands_in_the_page_not_on_the_window_buttons() {
+    let (button, focused) = tab_through(1, false);
+    assert_eq!(focused, Some(button));
+    // The order the shell used to draw in is what put them first.
+    let (button, focused) = tab_through(1, true);
+    assert!(focused.is_some());
+    assert_ne!(focused, Some(button));
+    // They are still reachable: the next Tab goes on to them.
+    let (button, focused) = tab_through(2, false);
+    assert!(focused.is_some());
+    assert_ne!(focused, Some(button));
+}

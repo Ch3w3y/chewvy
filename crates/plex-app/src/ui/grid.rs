@@ -14,7 +14,7 @@ use egui::{Align, Vec2};
 use plex_core::library::{Item, SortOption};
 
 use crate::ui::settings::PosterSize;
-use crate::ui::{chips, home, images, rail, theme};
+use crate::ui::{chips, home, images, theme};
 
 /// Space between cards, in both directions.
 pub const GAP: f32 = theme::GAP;
@@ -36,6 +36,7 @@ pub const PLAY_KINDS: [&str; 4] = ["movie", "episode", "clip", "video"];
 /// Clear space a page keeps on each side of its content: from the rail and
 /// from the window's right edge, the same gutter `egui::Frame` gives the panel
 /// these screens are drawn in.
+#[cfg(test)]
 const GUTTER: f32 = theme::PAGE_GUTTER;
 /// Clear space between a poster and its title.
 const POSTER_GAP: f32 = 10.0;
@@ -69,6 +70,7 @@ pub fn band(size: PosterSize) -> [f32; 2] {
 /// less [`Self::GUTTER`] on each side. [`Self::columns`] and [`Self::card_width`]
 /// lay their columns in exactly this width, which is how a page keeps its
 /// gutters whoever drew the panel around it.
+#[cfg(test)]
 #[must_use]
 pub fn content_width(window: f32, rail: f32) -> f32 {
     (window - rail - 2.0 * GUTTER).max(0.0)
@@ -436,11 +438,10 @@ pub fn show(
         return Some(action);
     }
 
-    // The grid holds its own gutters rather than trusting the panel it was put
-    // in: columns, card width and row height all come from the width that keeps
-    // a gutter clear on each side of the window.
-    let gutters = content_width(ui.ctx().content_rect().width(), rail::WIDTH);
-    let width = ui.available_width().min(gutters);
+    // The shell gives the page its gutters (wider on a very wide window, where
+    // the content column is capped, and narrower beside the compact rail), so
+    // the width it leaves is the width the columns are laid in.
+    let width = ui.available_width();
     let columns = columns(width, view.size);
     let card_width = card_width(width, view.size);
     let row_h = row_height(width, view.size);

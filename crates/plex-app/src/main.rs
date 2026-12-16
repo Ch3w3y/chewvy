@@ -122,7 +122,8 @@ impl Args {
 }
 
 fn usage() -> &'static str {
-    "usage: chewvy [--smoke [--fixture PATH] [--frames N]] [--smoke-frames N] [--smoke-label-frames N]\n\
+    "usage: chewvy [--tv] | [--smoke [--fixture PATH] [--frames N]] [--smoke-frames N] [--smoke-label-frames N]\n\
+       \x20 --tv                  start the app in the TV layout for this run (CHEWVY_LAYOUT=tv|desktop does the same)\n\
        \x20 --smoke               surfaceless EGL + llvmpipe composite measurement (default)\n\
        \x20 --smoke-frames N       video window host: fixture pumped into a real window, exit after N frames\n\
        \x20 --smoke-label-frames N label-only window host, exit after N presented frames\n\
@@ -493,16 +494,30 @@ fn preflight_player() -> bool {
     }
 }
 
+/// Start the app in the TV layout for this run (not stored).
+const TV_FLAG: &str = "--tv";
+
+/// Whether `argv` starts the app itself: no arguments, or only the app's own
+/// layout flag. A smoke or server mode never takes `--tv`.
+fn is_app_run(argv: &[String]) -> bool {
+    argv.iter().all(|arg| arg == TV_FLAG)
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if !argv.is_empty() {
+    // The app's own flags (`--tv`) still start the app; anything else is one
+    // of the measurement or server modes below.
+    let app = is_app_run(&argv);
+    if !app {
         // Before anything prints: a GUI-subsystem exe has no stdout until it
         // borrows its parent's console.
         plex_app::diag::attach_parent_console();
     }
+    if argv.iter().any(|arg| arg == TV_FLAG) {
+        plex_app::ui::request_tv_layout();
+    }
     // The app and the two server modes keep a log file; the smoke modes are
     // measurements whose output is their stdout/stderr alone.
-    let app = argv.is_empty();
     let server_mode = matches!(
         argv.first().map(String::as_str),
         Some("--capture" | "--diagnose-servers")
@@ -609,5 +624,23 @@ fn main() {
             );
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_app_starts_bare_or_with_its_layout_flag_only() {
+        assert!(is_app_run(&argv(&[])));
+        assert!(is_app_run(&argv(&["--tv"])));
+        assert!(!is_app_run(&argv(&["--smoke"])));
+        assert!(!is_app_run(&argv(&["--tv", "--smoke"])));
+        assert!(!is_app_run(&argv(&["--capture", "/"])));
     }
 }
