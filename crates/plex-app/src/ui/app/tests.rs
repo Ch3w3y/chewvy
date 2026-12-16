@@ -25,6 +25,20 @@ fn back_returns_to_the_entry_the_user_left_last() {
 }
 
 #[test]
+fn repeated_back_walks_the_whole_history_instead_of_bouncing() {
+    let mut ui = ui_without_worker();
+    ui.go(Entry::Home);
+    ui.go(section("11", "Movies"));
+    ui.go(Entry::Search);
+    assert!(ui.go_back());
+    assert_eq!(ui.current, Some(section("11", "Movies")));
+    assert!(ui.go_back());
+    assert_eq!(ui.current, Some(Entry::Home));
+    assert!(!ui.go_back());
+    assert_eq!(ui.current, Some(Entry::Home));
+}
+
+#[test]
 fn staying_on_one_entry_does_not_fill_the_history() {
     let mut history = History::default();
     for _ in 0..5 {

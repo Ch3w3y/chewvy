@@ -493,10 +493,28 @@ impl Ui {
 
     /// Move to a rail entry, remembering where the user was.
     fn go(&mut self, to: Entry) {
-        self.leave_search(&to);
         if let Some(from) = self.current.clone() {
             self.history.leave(&from);
         }
+        self.arrive(to);
+    }
+
+    /// Step back to the entry the user left last, if there is one.
+    ///
+    /// Unlike [`Ui::go`] the screen being left is not remembered: remembering
+    /// it made a second Back return to where the first one started, so Back
+    /// only ever bounced between the last two screens.
+    fn go_back(&mut self) -> bool {
+        let Some(entry) = self.history.back() else {
+            return false;
+        };
+        self.arrive(entry);
+        true
+    }
+
+    /// Show `to`, resetting the per-screen state a new screen starts without.
+    fn arrive(&mut self, to: Entry) {
+        self.leave_search(&to);
         self.current = Some(to.clone());
         self.entered = true;
         self.card_focus = None;
@@ -920,10 +938,14 @@ impl Ui {
                     || (i.modifiers.command && i.key_pressed(egui::Key::K)),
             )
         });
-        if alt_left || escape || (!typed_before && backspace) {
-            if let Some(entry) = self.history.back() {
-                self.go(entry);
-            }
+        // A remote's Back key (BrowserBack) and a mouse's back button step
+        // back too, at any density.
+        if alt_left
+            || escape
+            || (!typed_before && backspace)
+            || crate::ui::tenfoot::back_requested(root)
+        {
+            self.go_back();
             return;
         }
         if !typed_before && to_search {
@@ -1020,9 +1042,7 @@ impl Ui {
         )
         .on_hover_text("Back to the previous screen");
         if response.clicked() {
-            if let Some(entry) = self.history.back() {
-                self.go(entry);
-            }
+            self.go_back();
         }
     }
 }
