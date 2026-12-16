@@ -40,7 +40,7 @@ const HOVER: u8 = 13;
 pub const ALL_SOURCES: &str = "All sources";
 
 /// One navigation destination in the rail.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Entry {
     /// The landing screen (its hub rows arrive with the Home milestone).
     Home,
@@ -260,6 +260,18 @@ fn contents(
     rooms: usize,
 ) -> Option<Choice> {
     let mut choice = None;
+    // The focus engine's view of the shell: which screen is on show, so each
+    // remembers its own focus, and the rail as one column beside the page,
+    // entered at the row of the screen on show and walled at both ends.
+    crate::ui::tenfoot::screen(ui.ctx(), current);
+    crate::ui::tenfoot::enter(
+        ui.ctx(),
+        "rail",
+        crate::ui::tenfoot::Group::column()
+            .sealed()
+            .chrome()
+            .remembering(),
+    );
     ui.spacing_mut().item_spacing.y = ROW_GAP;
     let (logo, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
     brand::wordmark(ui.painter(), logo.min.x + 8.0, logo.min.y + 16.0, 20.0);
@@ -334,6 +346,7 @@ fn contents(
             nav_row(ui, entry.label(), Icon::Settings, section == Some(entry)),
         );
     }
+    crate::ui::tenfoot::leave(ui.ctx());
     choice.or(opened)
 }
 
@@ -537,6 +550,9 @@ fn nav_row(ui: &mut Ui, label: &str, glyph: Icon, selected: bool) -> bool {
     let left = rect.min.x + INSET + 30.0;
     draw_label(ui, rect, left, label, theme::medium(14.5), text);
     controls::ring_when_focused(ui.painter(), &response, rect, RADIUS);
+    if selected {
+        crate::ui::tenfoot::prefer(&response);
+    }
     response.clicked()
 }
 
@@ -579,6 +595,9 @@ fn sub_response(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
         color,
     );
     controls::ring_when_focused(ui.painter(), &response, rect, RADIUS);
+    if selected {
+        crate::ui::tenfoot::prefer(&response);
+    }
     response
 }
 

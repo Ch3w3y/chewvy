@@ -444,35 +444,113 @@ pub fn show(
     let columns = columns(width, view.size);
     let card_width = card_width(width, view.size);
     let row_h = row_height(width, view.size);
-    let mut opened = view
-        .navigate
-        .then(|| keyboard_action(ui, &view, columns, playing))
-        .flatten();
-    let mark = view.chips.unwatched;
     let per_row = columns.max(1);
     let rows = view.cards.len().div_ceil(per_row);
+    // The keyboard's selection and egui's focus are kept on the same card.
+    // The selection is this screen's (a card in a row not laid out can hold
+    // it); the focus is what Tab and the focus engine move. Whichever moved
+    // last wins: a focus that has gone to a chip or the rail lets go of the
+    // selection, and a focus that arrives on a card becomes it.
+    let state_id = egui::Id::new("library-grid-focus");
+    let last: Seen = ui
+        .ctx()
+        .data(|data| data.get_temp(state_id))
+        .unwrap_or_default();
+    let held = ui.ctx().memory(|memory| memory.focused());
+    // Coming back to a library puts the selection on the card it was left
+    // on, wherever the focus is while the page loads (on the rail's row, on
+    // a chip): until that card has the focus, the selection is not given up.
+    let left_id = egui::Id::new(("library-grid-left-on", view.title.as_str()));
+    let returning = (view.navigate
+        && view.focus.is_none()
+        && last.restoring.is_none()
+        && crate::ui::tenfoot::opening(ui.ctx()))
+    .then(|| {
+        let key: String = ui.ctx().data(|data| data.get_temp(left_id))?;
+        view.cards
+            .iter()
+            .position(|card| card.rating_key.as_deref() == Some(key.as_str()))
+    })
+    .flatten();
+    let restoring = last
+        .restoring
+        .filter(|index| view.focus == Some(*index))
+        .or(returning);
+    let elsewhere =
+        restoring.is_none() && held.is_some_and(|id| last.card.map(|(seen, _)| seen) != Some(id));
+    let selection = view
+        .focus
+        .filter(|index| !elsewhere && *index < view.cards.len());
+    let mut opened = (view.navigate && !elsewhere)
+        .then(|| {
+            let keys = Keys {
+                columns,
+                selection,
+                from: last.card.map(|(id, _)| id),
+                page_rows: last.page_rows.max(1),
+            };
+            keyboard_action(ui, &view, keys, playing)
+        })
+        .flatten();
+    let mark = view.chips.unwatched;
     // Every card has the same fixed size, so only the rows in view are laid out
     // and only their posters are asked for: a 1,600-item library costs what one
     // screenful costs, and the texture cache never holds more than it can show.
-    let area = egui::ScrollArea::vertical()
+    let mut area = egui::ScrollArea::vertical()
         .id_salt(("library-page", view.title.as_str()))
-        .auto_shrink([false; 2])
-        .show_rows(ui, row_h, rows, |ui, visible| {
-            for row in visible {
-                let first = row * per_row;
-                let Some(chunk) = view
-                    .cards
-                    .get(first..(first + per_row).min(view.cards.len()))
-                else {
-                    continue;
-                };
+        .auto_shrink([false; 2]);
+    // A selection the keys moved to a row out of view is scrolled to: the
+    // row is not laid out, so it cannot ask to be shown itself.
+    let pitch = row_h + ui.spacing().item_spacing.y;
+    if let Some(index) = selection.filter(|index| last.revealed != Some(*index)) {
+        let top = (index / per_row) as f32 * pitch;
+        let margin = if crate::ui::tenfoot::active(ui.ctx()) {
+            REVEAL_MARGIN[1]
+        } else {
+            REVEAL_MARGIN[0]
+        };
+        let [offset, viewport] = last.scroll;
+        if viewport > 0.0 {
+            if let Some(to) =
+                crate::ui::tenfoot::nav::reveal_offset(offset, viewport, top, top + row_h, margin)
+            {
+                area = area.vertical_scroll_offset(to);
+            }
+        }
+    }
+    let mut seen = None;
+    let area = area.show_rows(ui, row_h, rows, |ui, visible| {
+        for row in visible {
+            let first = row * per_row;
+            let Some(chunk) = view
+                .cards
+                .get(first..(first + per_row).min(view.cards.len()))
+            else {
+                continue;
+            };
+            // A row is named by its number, so a card keeps one id however
+            // far the grid has scrolled: the focus and the screen's memory of
+            // it hold while rows above come and go.
+            ui.push_id(("grid-row", row), |ui| {
                 // Cards hang from the row's top edge, so a two-line title never
                 // pushes its poster out of line with its neighbours.
                 ui.with_layout(egui::Layout::left_to_right(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = GAP;
                     for (i, card) in chunk.iter().enumerate() {
                         let index = first + i;
-                        let focused = keyboard_focus(ui, card, view.focus, index);
+                        let id = card_id(ui.id(), card);
+                        // The first card is where the focus starts, unless
+                        // the selection is on its way back to another.
+                        if index == 0 && restoring.is_none() {
+                            crate::ui::tenfoot::default_focus_id(ui.ctx(), id);
+                        }
+                        let focused = match selection {
+                            Some(selected) => selected == index,
+                            None => held == Some(id) && ui.input(|i| i.focused),
+                        };
+                        if focused {
+                            seen = Some((id, index));
+                        }
                         let clicked = poster(
                             ui,
                             artwork,
@@ -487,8 +565,44 @@ pub fn show(
                         }
                     }
                 });
+            });
+        }
+    });
+    let visible_rows = (area.inner_rect.height() / pitch).floor().max(1.0) as usize;
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            state_id,
+            Seen {
+                card: seen,
+                // Done once the card it was for holds the selection in view.
+                restoring: restoring.filter(|index| seen.map(|(_, at)| at) != Some(*index)),
+                revealed: selection,
+                scroll: [area.state.offset.y, area.inner_rect.height()],
+                page_rows: visible_rows,
+            },
+        );
+    });
+    // The focus arrived on a card by Tab, by the focus engine or by coming
+    // back to this page: that card is the selection now. And a focus that
+    // left for a chip or the rail takes the selection with it.
+    if let Some(key) = selection
+        .and_then(|index| view.cards.get(index))
+        .and_then(|card| card.rating_key.clone())
+    {
+        ui.ctx().data_mut(|data| data.insert_temp(left_id, key));
+    }
+    if opened.is_none() && view.navigate {
+        if let Some(index) = returning {
+            return Some(Action::Select(Some(index)));
+        }
+        match seen {
+            Some((_, index)) if view.focus != Some(index) => {
+                opened = Some(Action::Select(Some(index)));
             }
-        });
+            None if elsewhere && view.focus.is_some() => opened = Some(Action::Select(None)),
+            _ => {}
+        }
+    }
     // Of the content the area has laid out, how much is still below the
     // viewport: full content height, less what was scrolled past, less what the
     // viewport shows. All three come from the same `ScrollAreaOutput`.
@@ -529,6 +643,8 @@ fn chips_row(ui: &mut egui::Ui, state: &Chips, sorts: &[SortOption]) -> Option<A
     let order_action =
         flip_sort(state.sort.as_deref(), sorts).map(|value| Action::Sort(Some(value)));
     let mut action = None;
+    // One row for the arrows, between the rail and the posters under it.
+    crate::ui::tenfoot::enter(ui.ctx(), "grid-chips", crate::ui::tenfoot::Group::row());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = chips::GAP;
         let sort_chip = chips::slot(ui, &label);
@@ -580,49 +696,193 @@ fn chips_row(ui: &mut egui::Ui, state: &Chips, sorts: &[SortOption]) -> Option<A
         }
         chips::paint(ui, &sort_chip, &label, state.sort.is_some(), menu_open);
     });
+    crate::ui::tenfoot::leave(ui.ctx());
     action
 }
 
+/// What the grid knew of its own focus when it was last drawn.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    /// The card that held the selection or the focus, and its index, while
+    /// its row was laid out.
+    card: Option<(egui::Id, usize)>,
+    /// The card the selection is being put back on after the page was
+    /// returned to, until it holds it.
+    restoring: Option<usize>,
+    /// The selection the grid last made sure was in view.
+    revealed: Option<usize>,
+    /// The scroll offset and the viewport's height.
+    scroll: [f32; 2],
+    /// How many whole rows the viewport showed.
+    page_rows: usize,
+}
+
+/// How far clear of the grid's edges a row the keys moved to is brought, at
+/// a desk and in a ten-foot layout.
+const REVEAL_MARGIN: [f32; 2] = [12.0, 28.0];
+
+/// What the keys need to know of the grid as it was last drawn.
+struct Keys {
+    columns: usize,
+    /// The selection in effect this frame.
+    selection: Option<usize>,
+    /// The selected card's own id, to leave the grid from.
+    from: Option<egui::Id>,
+    /// How many rows PageUp and PageDown move.
+    page_rows: usize,
+}
+
+/// Where a key moves the selection among `count` cards in `columns`, and
+/// whether it leaves the grid instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    /// The selection goes to this card.
+    To(usize),
+    /// Nothing lies that way inside the grid, and the selection stays.
+    Stay,
+    /// The focus leaves the grid that way: to the chips above it, or to the
+    /// rail beside it.
+    Leave(Arrow),
+}
+
+/// One arrow's answer for a grid whose focus can leave it.
+///
+/// [`move_focus`] is the rule inside the grid. At its edges: Up from the
+/// first row leaves for the chips; Down from a row above the last, where the
+/// last is short and has no card straight below, goes to the last card; Down
+/// from the last row and Right from the last card stay. `edge_left` is the
+/// ten-foot rule that Left at the first column leaves for the rail; at a
+/// desk Left there wraps to the row above, as it always has.
+#[must_use]
+pub fn arrow_move(
+    columns: usize,
+    count: usize,
+    current: Option<usize>,
+    arrow: Arrow,
+    edge_left: bool,
+) -> Move {
+    let columns = columns.max(1);
+    let Some(at) = current.filter(|index| *index < count) else {
+        return match move_focus(columns, count, None, arrow) {
+            Some(first) => Move::To(first),
+            None => Move::Stay,
+        };
+    };
+    if arrow == Arrow::Left && edge_left && at % columns == 0 {
+        return Move::Leave(Arrow::Left);
+    }
+    match move_focus(columns, count, Some(at), arrow) {
+        Some(next) => Move::To(next),
+        None if arrow == Arrow::Up => Move::Leave(Arrow::Up),
+        None if arrow == Arrow::Down && at / columns < (count - 1) / columns => Move::To(count - 1),
+        None => Move::Stay,
+    }
+}
+
+/// Where Home, End, PageUp and PageDown move the selection: the first and
+/// the last card, and `page_rows` rows up or down in the same column,
+/// stopping at the first and the last row.
+#[must_use]
+pub fn page_move(
+    columns: usize,
+    count: usize,
+    current: Option<usize>,
+    key: PageKey,
+    page_rows: usize,
+) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let columns = columns.max(1);
+    let at = current.filter(|index| *index <= last).unwrap_or(0);
+    let step = columns.saturating_mul(page_rows.max(1));
+    let to = match key {
+        PageKey::Home => 0,
+        PageKey::End => last,
+        PageKey::Up => {
+            let rows_up = (at / columns).min(page_rows.max(1));
+            at - rows_up * columns
+        }
+        PageKey::Down => {
+            let to = at.saturating_add(step);
+            if to <= last {
+                to
+            } else {
+                // The same column in the last row that has one, else the end.
+                let column = at % columns;
+                let in_last = (last / columns) * columns + column;
+                if in_last <= last {
+                    in_last
+                } else {
+                    last
+                }
+            }
+        }
+    };
+    Some(to)
+}
+
+/// The keys that move a selection further than one card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageKey {
+    Home,
+    End,
+    Up,
+    Down,
+}
+
 /// The arrow and Enter the browsing screen answers with: an arrow moves the
-/// selection with [`move_focus`] (only the grid knows its own columns and card
+/// selection with [`arrow_move`] (only the grid knows its own columns and card
 /// count), Enter acts on the selected card through [`open`], which is the same
 /// answer a click on that card gives.
-fn keyboard_action(
-    ui: &egui::Ui,
-    view: &View<'_>,
-    columns: usize,
-    playing: bool,
-) -> Option<Action> {
+fn keyboard_action(ui: &egui::Ui, view: &View<'_>, keys: Keys, playing: bool) -> Option<Action> {
     // While a text field holds the keyboard focus the arrows move its caret and
     // Backspace edits it; Alt+Left belongs to the screen's Back.
     let alt = ui.input(|i| i.modifiers.alt);
+    let count = view.cards.len();
     if !view.typing && !alt {
-        for key in [
-            egui::Key::ArrowLeft,
-            egui::Key::ArrowRight,
-            egui::Key::ArrowUp,
-            egui::Key::ArrowDown,
+        for (key, arrow) in [
+            (egui::Key::ArrowLeft, Arrow::Left),
+            (egui::Key::ArrowRight, Arrow::Right),
+            (egui::Key::ArrowUp, Arrow::Up),
+            (egui::Key::ArrowDown, Arrow::Down),
+        ] {
+            if !ui.input(|i| i.key_pressed(key)) {
+                continue;
+            }
+            let edge_left = crate::ui::tenfoot::active(ui.ctx());
+            return match arrow_move(keys.columns, count, keys.selection, arrow, edge_left) {
+                Move::To(index) => Some(Action::Select(Some(index))),
+                Move::Stay => None,
+                Move::Leave(way) => {
+                    let dir = match way {
+                        Arrow::Left => crate::ui::tenfoot::Dir::Left,
+                        Arrow::Right => crate::ui::tenfoot::Dir::Right,
+                        Arrow::Up => crate::ui::tenfoot::Dir::Up,
+                        Arrow::Down => crate::ui::tenfoot::Dir::Down,
+                    };
+                    // The focus engine finds what lies that way; the grid
+                    // lets go of its selection once the focus has left.
+                    if let Some(from) = keys.from {
+                        crate::ui::tenfoot::exit(ui.ctx(), from, dir);
+                    }
+                    None
+                }
+            };
+        }
+        for (key, page) in [
+            (egui::Key::Home, PageKey::Home),
+            (egui::Key::End, PageKey::End),
+            (egui::Key::PageUp, PageKey::Up),
+            (egui::Key::PageDown, PageKey::Down),
         ] {
             if ui.input(|i| i.key_pressed(key)) {
-                let arrow = match key {
-                    egui::Key::ArrowLeft => Arrow::Left,
-                    egui::Key::ArrowRight => Arrow::Right,
-                    egui::Key::ArrowUp => Arrow::Up,
-                    _ => Arrow::Down,
-                };
-                let current = view.focus.filter(|&index| index < view.cards.len());
-                return Some(Action::Select(move_focus(
-                    columns,
-                    view.cards.len(),
-                    current,
-                    arrow,
-                )));
+                return page_move(keys.columns, count, keys.selection, page, keys.page_rows)
+                    .map(|index| Action::Select(Some(index)));
             }
         }
     }
     if !playing && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        if let Some((index, card)) = view
-            .focus
+        if let Some((index, card)) = keys
+            .selection
             .and_then(|index| view.cards.get(index).map(|card| (index, card)))
         {
             return open(card, index);
@@ -636,21 +896,6 @@ fn keyboard_action(
 #[must_use]
 fn card_id(grid: egui::Id, card: &Card) -> egui::Id {
     grid.with(("grid-card", card.rating_key.as_deref().unwrap_or_default()))
-}
-
-/// Whether this card is the one to ring: the screen's own keyboard selection, or
-/// the card egui already holds the keyboard focus on. Only the rows in view are
-/// laid out, so egui focus is read by id rather than by asking which widget is
-/// focused.
-fn keyboard_focus(ui: &egui::Ui, card: &Card, selection: Option<usize>, index: usize) -> bool {
-    if selection == Some(index) {
-        return true;
-    }
-    if !ui.input(|i| i.focused) {
-        return false;
-    }
-    let id = card_id(ui.id(), card);
-    ui.ctx().memory(|mem| mem.has_focus(id))
 }
 
 #[path = "grid/poster.rs"]

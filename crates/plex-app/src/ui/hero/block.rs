@@ -258,6 +258,8 @@ fn buttons(ui: &mut egui::Ui, origin: Pos2, id: Id, item: &Item, playable: bool)
             fraction,
             left: home::time_left(minutes),
         });
+    // One row for the arrows, and where the focus starts on Home.
+    crate::ui::tenfoot::enter(ui.ctx(), "hero-buttons", crate::ui::tenfoot::Group::row());
     let play = overlay::primary(
         ui,
         origin,
@@ -274,6 +276,12 @@ fn buttons(ui: &mut egui::Ui, origin: Pos2, id: Id, item: &Item, playable: bool)
         "Details",
         playable,
     );
+    crate::ui::tenfoot::leave(ui.ctx());
+    crate::ui::tenfoot::default_focus(&play);
+    let held = play.has_focus() || details.has_focus();
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(focus_id(), (pass, held)));
     if !playable {
         None
     } else if play.clicked() {
@@ -283,6 +291,22 @@ fn buttons(ui: &mut egui::Ui, origin: Pos2, id: Id, item: &Item, playable: bool)
     } else {
         None
     }
+}
+
+/// Where the hero keeps whether one of its buttons held the keyboard focus,
+/// and in which pass that was seen.
+fn focus_id() -> Id {
+    Id::new("home-hero-focus")
+}
+
+/// Whether one of the hero's buttons held the keyboard focus when the hero
+/// was last drawn, which was this frame or the one before. While it does the
+/// carousel holds still (the button under the focus would otherwise change
+/// to another title's), and the page shows the hero whole.
+pub(super) fn held_focus(ctx: &egui::Context) -> bool {
+    let now = ctx.cumulative_pass_nr();
+    ctx.data(|data| data.get_temp::<(u64, bool)>(focus_id()))
+        .is_some_and(|(pass, held)| held && now.saturating_sub(pass) <= 1)
 }
 
 /// `From [Plex] Living Room NAS`, with the mark of the service the item is on.

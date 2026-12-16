@@ -246,6 +246,7 @@ fn ancestor_links(ui: &mut egui::Ui, origin: Pos2, above: &[Ancestor]) -> (f32, 
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(format!("Go to {}", ancestor.title));
         crate::ui::legible::on_art(&painter, rect.min, galley);
+        crate::ui::controls::ring_when_focused(&painter, &link, rect.expand(4.0), 6.0);
         if link.hovered() {
             painter.line_segment(
                 [rect.left_bottom(), rect.right_bottom()],
@@ -294,7 +295,25 @@ fn buttons(
         Some(start) => format!("Resume from {}", clock(start)),
         None => pill_text(page).unwrap_or_else(|| "Play".to_owned()),
     };
-    let play = overlay::primary(ui, origin, id, &label, None, !playing);
+    // One row for the arrows, and where the focus starts on the page.
+    crate::ui::tenfoot::enter(ui.ctx(), "detail-buttons", crate::ui::tenfoot::Group::row());
+    let action = button_row(ui, origin, id, &label, page, target, playing);
+    crate::ui::tenfoot::leave(ui.ctx());
+    action
+}
+
+/// The buttons of [`buttons`], left to right.
+fn button_row(
+    ui: &mut egui::Ui,
+    origin: Pos2,
+    id: egui::Id,
+    label: &str,
+    page: &Page,
+    target: Target,
+    playing: bool,
+) -> Option<Action> {
+    let play = overlay::primary(ui, origin, id, label, None, !playing);
+    crate::ui::tenfoot::default_focus(&play);
     if !playing && play.clicked() {
         return Some(Action::Play(target));
     }

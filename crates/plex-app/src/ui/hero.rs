@@ -167,7 +167,13 @@ pub fn show(
         art_rect.height() as u32,
     );
     bleed::paint(ui.ctx(), art_rect, texture, bleed::Mask::Hero);
+    let was_held = block::held_focus(ui.ctx());
     let pick = block::show(ui, hero, id, item, artwork, playable, servers.of(item));
+    // The focus coming up from a shelf brings the whole hero back, not just
+    // the strip its buttons are in.
+    if !was_held && block::held_focus(ui.ctx()) && crate::ui::tenfoot::by_keyboard(ui.ctx()) {
+        ui.scroll_to_rect(hero, Some(egui::Align::TOP));
+    }
     if count > 1 {
         paint_dots(ui, hero, count, index);
     }
@@ -179,10 +185,13 @@ pub fn show(
 fn carousel(ui: &mut egui::Ui, hero: egui::Rect, id: Id, count: usize) -> usize {
     // Whether the pointer is over the hero decides whether the countdown runs
     // this frame, and it is read before anything is drawn.
+    // The keyboard's focus on a hero button holds the carousel as the
+    // pointer does: Enter must act on the title that was on show.
     let hovered = ui
         .ctx()
         .pointer_interact_pos()
-        .is_some_and(|pos| hero.contains(pos));
+        .is_some_and(|pos| hero.contains(pos))
+        || block::held_focus(ui.ctx());
     let dt = ui.ctx().input(|input| input.predicted_dt);
     let state = ui.ctx().data_mut(|data| {
         let carousel =
@@ -221,6 +230,13 @@ fn carousel(ui: &mut egui::Ui, hero: egui::Rect, id: Id, count: usize) -> usize 
 /// dot, so a dot is a target and not a hairline.
 fn dot_clicks(ui: &mut egui::Ui, hero: egui::Rect, id: Id, count: usize) -> Option<usize> {
     let mut clicked = None;
+    // Left to the pointer: the arrows move between the hero's buttons and
+    // the shelves, and the carousel turns by itself.
+    crate::ui::tenfoot::enter(
+        ui.ctx(),
+        "hero-dots",
+        crate::ui::tenfoot::Group::pointer_only(),
+    );
     for (ordinal, rect) in dot_rects(hero, count).into_iter().enumerate() {
         let box_id = id.with(("hero-dot", ordinal));
         let response = cards::pointer(ui.interact(rect, box_id, Sense::click()))
@@ -235,6 +251,7 @@ fn dot_clicks(ui: &mut egui::Ui, hero: egui::Rect, id: Id, count: usize) -> Opti
             clicked = Some(ordinal);
         }
     }
+    crate::ui::tenfoot::leave(ui.ctx());
     clicked
 }
 

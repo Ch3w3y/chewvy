@@ -268,8 +268,9 @@ fn cast_row(ui: &mut Ui, item: &Item, artwork: &mut images::Artwork) {
 fn cast_link(ui: &mut Ui, name: &str, rect: egui::Rect) {
     let press = ui.interact(rect, ui.id().with(("cast-link", name)), Sense::click());
     let press = crate::ui::cards::pointer(press);
+    let center = pos2(rect.min.x + CAST_THUMB / 2.0, rect.min.y + CAST_THUMB / 2.0);
+    crate::ui::controls::round_ring_when_focused(ui.painter(), &press, center, CAST_THUMB / 2.0);
     if press.hovered() {
-        let center = pos2(rect.min.x + CAST_THUMB / 2.0, rect.min.y + CAST_THUMB / 2.0);
         ui.painter().circle_stroke(
             center,
             CAST_THUMB / 2.0 + 2.0,
@@ -357,17 +358,21 @@ fn season_chips(ui: &mut Ui, page: &mut Page) -> Option<String> {
     );
     let (boxes, height) = chips_block(ui, &measured);
     let mut asked = None;
+    // One row for the arrows, entered at the season on show.
+    crate::ui::tenfoot::enter(
+        ui.ctx(),
+        "detail-seasons",
+        crate::ui::tenfoot::Group::row().remembering(),
+    );
     for ((key, _, active), box_rect) in listed.iter().zip(&boxes) {
-        let press = ui.interact(
-            *box_rect,
-            ui.id().with(("season", key)),
-            if *active {
-                Sense::hover()
-            } else {
-                Sense::click()
-            },
-        );
-        let press = crate::ui::cards::pointer(press);
+        // The season on show stays focusable though a click on it asks for
+        // nothing: the focus that chose it must not fall off the chip.
+        let press = ui.interact(*box_rect, ui.id().with(("season", key)), Sense::click());
+        let press = if *active {
+            press
+        } else {
+            crate::ui::cards::pointer(press)
+        };
         season_state(
             ui,
             *box_rect,
@@ -375,11 +380,21 @@ fn season_chips(ui: &mut Ui, page: &mut Page) -> Option<String> {
             *active,
             &press,
         );
-        if press.clicked() {
+        crate::ui::controls::ring_when_focused(
+            ui.painter(),
+            &press,
+            *box_rect,
+            f32::from(chips::RADIUS.nw),
+        );
+        if *active {
+            crate::ui::tenfoot::prefer(&press);
+        }
+        if press.clicked() && !*active {
             page.select_season(key);
             asked = Some(key.clone());
         }
     }
+    crate::ui::tenfoot::leave(ui.ctx());
     ui.add_space(height + theme::SPACING_BASE * 2.0);
     let progress = selected_season(&*page).and_then(super::season_progress);
     if let Some(progress) = progress {
@@ -467,6 +482,9 @@ fn loading_rows(ui: &mut Ui) {
         .request_repaint_after(std::time::Duration::from_millis(33));
 }
 
+/// How far outside an episode row its focus ring is drawn.
+const ROW_RING_GAP: f32 = 4.0;
+
 /// The episodes of the season in view, one row each; a row's click opens that
 /// episode's overview, where Play / Resume starts it.
 fn episode_rows(
@@ -487,16 +505,26 @@ fn episode_rows(
         loading_rows(ui);
         return None;
     }
+    // A column for the arrows: Up from the first episode returns to the
+    // seasons, Down from the last goes on to the cast.
+    crate::ui::tenfoot::enter(
+        ui.ctx(),
+        "detail-episodes",
+        crate::ui::tenfoot::Group::column(),
+    );
     for episode in &page.episodes {
         if episode_row(ui, episode, artwork, playing) {
-            asked = Some(Target {
-                rating_key: episode.rating_key.clone()?,
-                title: super::play_title(episode),
-                start: home::resume_start(episode),
-            });
+            if let Some(rating_key) = episode.rating_key.clone() {
+                asked = Some(Target {
+                    rating_key,
+                    title: super::play_title(episode),
+                    start: home::resume_start(episode),
+                });
+            }
         }
         ui.add_space(theme::GAP);
     }
+    crate::ui::tenfoot::leave(ui.ctx());
     asked
 }
 
@@ -663,6 +691,13 @@ pub(super) fn episode_row(
             .clone()
             .on_hover_cursor(egui::CursorIcon::PointingHand);
     }
+    // The ring stands off the row, so it does not cut through its text.
+    crate::ui::controls::ring_when_focused(
+        ui.painter(),
+        &press,
+        rect.expand(ROW_RING_GAP),
+        f32::from(theme::CARD_RADIUS_U8),
+    );
     press.clicked()
 }
 

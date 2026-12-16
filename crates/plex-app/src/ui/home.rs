@@ -42,6 +42,9 @@ pub enum RowShape {
 }
 /// The gap from one shelf's reserved caption block to the next shelf's title.
 const ROW_GAP: f32 = 14.0;
+/// How far clear of the page's edges a shelf is brought when the keyboard's
+/// focus arrives on one of its cards.
+const FOCUS_MARGIN: f32 = 12.0;
 /// `hubIdentifier` values naming the continue shelf, lowercased without
 /// separators: `home.continue` (home hubs) and `continueWatching` (search).
 const CONTINUE_IDS: [&str; 2] = ["homecontinue", "continuewatching"];
@@ -573,6 +576,7 @@ fn shelf(
     let ([card_w, card_h], _) = card_size(shape);
     let content = visible.len() as f32 * (card_w + SHELF_GAP);
 
+    let title_top = ui.cursor().min.y;
     ui.horizontal(|ui| {
         crate::ui::legible::label(ui, theme::strong(title).size(theme::H2_SIZE));
         // The chevron that says this row goes on that way.
@@ -600,6 +604,10 @@ fn shelf(
 
     let mut play = None;
     let mut reveal = 0.0_f32;
+    let mut focused = false;
+    // A shelf is a row the arrows step along, entered at the card it was
+    // left on.
+    crate::ui::tenfoot::enter(ui.ctx(), id, crate::ui::tenfoot::Group::row().remembering());
     let area = egui::ScrollArea::horizontal()
         .id_salt(id)
         .auto_shrink([false, true])
@@ -629,9 +637,11 @@ fn shelf(
                     // Keyboard focus must not land on a card the band cannot
                     // show: pull the row to it.
                     if response.gained_focus() {
-                        let rect = response.rect;
+                        // With room for the ring, which the band would clip.
+                        let rect = response.rect.expand2(egui::vec2(FOCUS_MARGIN, 0.0));
                         reveal += (rect.max.x - (left + band_width)).max(0.0);
                         reveal -= (left - rect.min.x).max(0.0);
+                        focused = crate::ui::tenfoot::by_keyboard(ui.ctx());
                     }
                     ui.add_space(SHELF_GAP);
                 }
@@ -641,8 +651,27 @@ fn shelf(
     // The band is the whole area the row was given: its title line through its
     // cards. Both ends of it get a pager arrow, and only while the row has
     // cards the band cannot show.
+    crate::ui::tenfoot::leave(ui.ctx());
     let band = egui::Rect::from_min_max(egui::pos2(left, top), area.inner_rect.max);
+    // The focus arriving on a card brings its whole shelf up the page: the
+    // title that says what the row is, and the captions under the cards.
+    if focused {
+        let whole = egui::Rect::from_min_max(
+            egui::pos2(left, title_top - FOCUS_MARGIN),
+            // Measured, not read off the row's area: an area the page has
+            // scrolled half out of view reports only what it shows.
+            egui::pos2(band.max.x, top + card_h + CAPTION_HEIGHT + FOCUS_MARGIN),
+        );
+        ui.scroll_to_rect(whole, None);
+    }
     let mut paging = reveal;
+    // The pager arrows are the pointer's: the arrow keys already page the
+    // row by moving along it.
+    crate::ui::tenfoot::enter(
+        ui.ctx(),
+        (id, "pager"),
+        crate::ui::tenfoot::Group::pointer_only(),
+    );
     if clamp > 0.0 {
         // Each arrow shows only while there is more of the row its way: none
         // pointing back at the start, none pointing on at the end.
@@ -673,6 +702,7 @@ fn shelf(
             );
         }
     }
+    crate::ui::tenfoot::leave(ui.ctx());
     // The wheel (F38). A plain vertical wheel belongs to the page, never to a
     // row: the row only takes a delta that came sideways, or one held with
     // Shift, and only while the pointer is over its band and the row has cards
