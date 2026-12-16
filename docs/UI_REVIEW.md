@@ -52,18 +52,18 @@ Ranked by what a user meets first:
 |---|---|---|---|
 | 1 | A detail page reserved its head twice, leaving about 450 points of nothing before Seasons or Cast | Layout | Fixed |
 | 2 | No ten-foot mode: on an unscaled 4K television the type is a third of the size it needs, and only the grid answers the arrow keys | TV | Designed, foundations landed |
-| 3 | Tab starts on the window's minimise button on every screen | Focus | Needs `ui/app.rs` |
-| 4 | The wheel does nothing in a page's 48-point gutters | Controls | Needs `ui/app.rs` |
+| 3 | Tab starts on the window's minimise button on every screen | Focus | Fixed (window buttons drawn last) |
+| 4 | The wheel does nothing in a page's 48-point gutters | Controls | Fixed (the wheel over a gutter scrolls the page) |
 | 5 | The hero filled a short window, hiding that Home goes on | Layout | Fixed |
 | 6 | A season with no episodes showed loading rows for ever | Integrations | Fixed |
-| 7 | The rail is 248 points at every width: 26% of the smallest window | Layout | Designed |
-| 8 | Nothing caps a page's width: 27 poster columns at 32:9, text columns stranded at the left | Layout | Token landed, needs `ui/app.rs` |
+| 7 | The rail is 248 points at every width: 26% of the smallest window | Layout | Done (icon strip below 1100 points) |
+| 8 | Nothing caps a page's width: 27 poster columns at 32:9, text columns stranded at the left | Layout | Fixed (`CONTENT_MAX` applied to the page) |
 | 9 | Quiet links over artwork sank into it | Polish | Fixed |
 | 10 | Episode text was 360 points wide however wide the page | Layout | Fixed |
 | 11 | Home, detail pages and the player have no arrow-key navigation, and opening a page does not move the focus to its main action | Focus | Designed |
-| 12 | Interface zoom works (Ctrl +/-) but is not documented, offered in Settings or remembered | HiDPI | Documented; setting designed |
+| 12 | Interface zoom works (Ctrl +/-) but is not documented, offered in Settings or remembered | HiDPI | Done (Settings > Interface, remembered) |
 | 13 | Scrolled detail text is cut by a hard line under the Back row; scroll bars are hidden there and on Home | Polish | Open |
-| 14 | Settings is one 720-point column pinned left | Layout | Open |
+| 14 | Settings is one 720-point column pinned left | Layout | Fixed (centred from `Class::Wide`) |
 | 15 | Player controls cannot be reached by keyboard except by Tab; arrows always seek | TV | Designed |
 
 ## 1. Layout across window sizes and shapes
@@ -548,7 +548,19 @@ as a widget yet), and the player.
 ## Changes for files held by another stream
 
 These were not made because `ui/app.rs` and `ui/app/*.rs` were being edited
-elsewhere. Each is small.
+elsewhere. All six have since been made; notes on how they differ from the
+plan below:
+
+- The gutters are a child `Ui` of the central panel (`app/layout.rs`,
+  `page_rect`), not an `egui::Margin`, which is `i8` in egui 0.36 and so is
+  the scroll areas' `content_margin`; a wheel over a gutter is handed to the
+  page's scroll area (`forward_gutter_wheel`) instead of every page padding
+  its own content.
+- Focus on open is requested by the shell when a page was entered with Enter
+  or Space and taken by the first `overlay::primary` button drawn (the
+  hero's and a detail page's Play or Resume), so no page asks for it itself.
+- The interface size steps through 80% to 200%; the zoom keys step the same
+  stored value rather than egui's own factor.
 
 1. **Tab order** (`ui/app.rs`): move the `crate::ui::chrome::controls(...)`
    call at line 481 to just before

@@ -9,12 +9,15 @@ Every key Chewvy answers, by screen. The keys come from
 | Key | Action |
 |---|---|
 | F11 | Enter or leave full screen |
+| F10 | Switch between the Desktop and TV layouts (remembered) |
 | Tab, Shift+Tab | Move the keyboard focus to the next or the previous control. A ring shows where it is. |
 | Enter, Space | Press the focused control |
-| Ctrl + `+`, Ctrl + `-` | Make the whole interface larger or smaller |
-| Ctrl + 0 | Back to the normal size |
+| Ctrl + `+`, Ctrl + `-` | Make the whole interface larger or smaller, through the sizes Settings > Interface offers |
+| Ctrl + 0 | Back to the normal size (100%) |
 
-The interface size is for this run only: Chewvy starts at the normal size.
+The interface size is remembered: it is the Interface size row in Settings,
+on top of the system's own scale. `--tv` or `CHEWVY_LAYOUT=tv` starts one run
+in the TV layout without changing the stored choice.
 Space presses a control only while browsing. In the player it plays or pauses.
 
 ## Browsing
