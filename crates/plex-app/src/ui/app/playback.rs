@@ -21,24 +21,53 @@ const PROGRESS_TICK: Duration = Duration::from_secs(5);
 
 impl Ui {
     pub(super) fn begin_playback(&mut self, request: PlayRequest, ctx: &egui::Context) {
-        self.handoff = None;
         // A new item starts its own reporting: the first position the player
         // reaches is the report that tells a server the item began.
         self.progress_at = None;
+        self.closing = Some(Closing {
+            session: request.session.clone(),
+            last: None,
+        });
         match player::start(request, self.settings.video(), self.hdr.output, ctx) {
-            Ok(()) => {
-                self.overlay = Some(Overlay::default());
-                self.status.clear();
-                self.error = None;
-                self.player_opened();
+            Ok(player::Opening::Opened) => self.playback_opened(),
+            // The previous item's core is still going: the black hand-off
+            // screen stays up until the item opens a frame or two later.
+            Ok(player::Opening::Queued) => {
+                self.handoff.get_or_insert_with(|| "Loading…".to_owned());
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => self.playback_failed(e),
         }
+    }
+
+    /// Open a start [`player::start`] queued, once the core before it is gone.
+    pub(super) fn open_queued_playback(&mut self) {
+        match player::open_queued() {
+            Some(Ok(())) => self.playback_opened(),
+            Some(Err(e)) => self.playback_failed(e),
+            None => {}
+        }
+    }
+
+    fn playback_opened(&mut self) {
+        self.handoff = None;
+        self.overlay = Some(Overlay::default());
+        self.status.clear();
+        self.error = None;
+        self.player_opened();
+    }
+
+    fn playback_failed(&mut self, error: String) {
+        self.handoff = None;
+        self.closing = None;
+        self.error = Some(error);
     }
 
     /// The playing screen: [`Overlay`] over the video the host renders behind it.
     pub(super) fn draw_playback(&mut self, root: &mut egui::Ui) {
         self.report_progress(root.ctx());
+        if let (Some(closing), Some(at)) = (self.closing.as_mut(), player::position()) {
+            closing.last = Some(at);
+        }
         let badge = self.together.badge();
         let overlay = self.overlay.get_or_insert_with(Overlay::default);
         overlay.group = badge;
@@ -153,7 +182,7 @@ impl Ui {
             return;
         };
         self.progress_at = Some(now);
-        self.send(Cmd::JellyfinProgress {
+        self.send(Cmd::Progress {
             time_ms: (position * 1000.0) as u64,
             paused,
             enabled: self.settings.progress_sync,
@@ -166,14 +195,32 @@ impl Ui {
     /// Stop the player, say where it stopped, and end its server stream
     /// session, if it had one.
     pub(super) fn end_playback(&mut self) {
-        let session = player::with(|p| p.request().session.clone()).flatten();
+        // A start still queued behind an earlier core has a session too.
+        let session = player::with(|p| p.request().session.clone())
+            .or_else(|| player::queued(|r| r.session.clone()))
+            .flatten();
         let last = player::position();
         player::stop();
         self.overlay = None;
+        self.closing = None;
+        self.report_stop(session, last);
+    }
+
+    /// The window is closing: report where the item stopped and end its
+    /// session, as [`Ui::end_playback`] would have. The host has already
+    /// stopped the player by now (it must, while its GL context is current),
+    /// so this uses what the playing screen last saw.
+    pub(crate) fn closed(&mut self) {
+        if let Some(Closing { session, last }) = self.closing.take() {
+            self.report_stop(session, last);
+        }
+    }
+
+    fn report_stop(&self, session: Option<String>, last: Option<(f64, bool)>) {
         // One position more than the paced report: this is the one a server
         // writes down, and the player still knows where it stopped.
         if let Some((position, paused)) = last {
-            self.send(Cmd::JellyfinProgress {
+            self.send(Cmd::Progress {
                 time_ms: (position * 1000.0) as u64,
                 paused,
                 enabled: self.settings.progress_sync,
@@ -181,6 +228,13 @@ impl Ui {
         }
         self.send(Cmd::StopStream(session));
     }
+}
+
+/// What the window's close has to tell the worker about the item playing:
+/// its server session, and the last position the playing screen saw.
+pub(super) struct Closing {
+    pub session: Option<String>,
+    pub last: Option<(f64, bool)>,
 }
 
 /// Black with one line of text while the next item resolves.

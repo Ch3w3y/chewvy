@@ -36,6 +36,18 @@ All notable changes to Chewvy are recorded here. The format follows
   including when that is an unencrypted file (macOS, or no keyring on Linux).
 - Token files are written atomically, and a damaged one is set aside
   (`.corrupt-<time>`) instead of making every later sign-in fail.
+- The next episode, a quality switch or a move to or from the HDR window no
+  longer freezes the window for up to two seconds while the previous item's
+  player shuts down: the black loading screen stays up and the item opens
+  as soon as the old player is gone.
+- A background worker restarted after a crash no longer sends you back to
+  Home or the sign-in choice; the screen you are on stays, and the playing
+  item keeps reporting its position.
+- With Progress sync on, Plex items now report their position while they
+  play and when they stop; before, only Jellyfin positions reached the
+  server, and a Plex item's stop named the position it started at.
+  Closing the window during playback reports the last position and ends the
+  server's stream session.
 
 ### Changed
 

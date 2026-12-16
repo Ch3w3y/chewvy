@@ -386,3 +386,81 @@ fn a_command_nobody_receives_marks_the_worker_lost() {
     ui.send(Cmd::Home);
     assert!(ui.worker_lost());
 }
+
+/// A [`Ui`] whose sends can be read back.
+fn ui_with_commands() -> (Ui, mpsc::Receiver<Cmd>) {
+    let (cmd, cmd_rx) = mpsc::channel();
+    let (_ev_tx, ev) = mpsc::channel();
+    (Ui::new(cmd, ev), cmd_rx)
+}
+
+fn libraries(server: &str) -> Ev {
+    Ev::Sections {
+        server: server.to_owned(),
+        sections: vec![("11".to_owned(), "Movies".to_owned())],
+    }
+}
+
+/// Someone browsing a library when the worker restarts stays in it: the
+/// start-up's libraries refresh the rail, its "no Plex" and status lines drop.
+#[test]
+fn a_worker_restart_leaves_the_user_where_they_are() {
+    let (mut ui, _cmds) = ui_with_commands();
+    ui.apply(libraries("Den"));
+    ui.go(section("11", "Movies"));
+    ui.apply(Ev::WorkerRestarted);
+    ui.apply(Ev::Error("restarted".to_owned()));
+    ui.apply(Ev::Status("Signed in. Finding your servers…".to_owned()));
+    ui.apply(Ev::Sections {
+        server: "Den".to_owned(),
+        sections: vec![
+            ("11".to_owned(), "Movies".to_owned()),
+            ("12".to_owned(), "Shows".to_owned()),
+        ],
+    });
+    ui.apply(Ev::NoPlex);
+    ui.apply(Ev::WorkerReady);
+    assert!(matches!(ui.screen, Screen::Connected));
+    assert_eq!(ui.current, Some(section("11", "Movies")));
+    assert_eq!(ui.sections.len(), 2, "the rail took the new libraries in");
+    assert!(!ui.resuming);
+    // After the start-up, answers act as they always do.
+    ui.apply(libraries("Den"));
+    assert_eq!(ui.current, Some(Entry::Home));
+}
+
+/// Without a restart the same answer is a connect, which opens Home.
+#[test]
+fn a_first_start_still_opens_home() {
+    let (mut ui, _cmds) = ui_with_commands();
+    ui.apply(Ev::WorkerReady);
+    ui.apply(libraries("Den"));
+    assert!(matches!(ui.screen, Screen::Connected));
+    assert_eq!(ui.current, Some(Entry::Home));
+}
+
+/// The window's close reports the last position the playing screen saw and
+/// ends the item's session, after the host has already stopped the player.
+#[test]
+fn closing_the_window_reports_where_the_item_stopped() {
+    let (mut ui, cmds) = ui_with_commands();
+    ui.closing = Some(playback::Closing {
+        session: Some("abc".to_owned()),
+        last: Some((12.5, true)),
+    });
+    ui.closed();
+    let sent: Vec<Cmd> = cmds.try_iter().collect();
+    assert!(matches!(
+        sent.as_slice(),
+        [
+            Cmd::Progress {
+                time_ms: 12_500,
+                paused: true,
+                ..
+            },
+            Cmd::StopStream(Some(session)),
+        ] if session == "abc"
+    ));
+    ui.closed();
+    assert!(cmds.try_iter().next().is_none(), "reported once");
+}

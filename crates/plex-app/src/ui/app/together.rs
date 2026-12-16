@@ -203,8 +203,11 @@ impl Ui {
                 let command = Command::SeekTo { position };
                 together.command = Some(command);
                 let loaded = player::with(|p| p.request().rating_key == item).unwrap_or(false);
+                // Queued behind the previous core, it is already on its way.
+                let queued = player::queued(|r| r.rating_key == item).unwrap_or(false);
                 match together.follower.as_mut().filter(|_| loaded) {
                     Some(follower) => follower.command(command),
+                    None if queued => {}
                     None => together.open = Some((item, position)),
                 }
             }
@@ -332,7 +335,7 @@ impl Ui {
         }
         if let Some((item, position)) = self.together.open.take() {
             if self.together.group.is_some() {
-                if player::is_active() {
+                if player::is_active() || player::queued(|_| ()).is_some() {
                     self.end_playback();
                 }
                 self.handoff = Some("Opening the group's title…".into());
