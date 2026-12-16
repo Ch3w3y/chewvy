@@ -176,7 +176,7 @@ display or FFI crate (enforced by `crates/plex-core/tests/workspace_contract.rs`
 | khronos_api | 3.1.0 | license: Apache-2.0 | transitive | crates.io |
 | kurbo | 0.13.1 | license: Apache-2.0 OR MIT | transitive | crates.io |
 | libc | 0.2.189 | license: MIT OR Apache-2.0 | transitive | crates.io |
-| libloading | 0.8.9 | license: ISC | transitive | crates.io |
+| libloading | 0.8.9 | license: ISC | plex-player (dev-dependencies), plex-player (target.'cfg(windows)'.dependencies) | crates.io |
 | linebender_resource_handle | 0.1.1 | license: Apache-2.0 OR MIT | transitive | crates.io |
 | linux-raw-sys | 0.12.1 | license: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | transitive | crates.io |
 | linux-raw-sys | 0.4.15 | license: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | transitive | crates.io |
@@ -501,6 +501,17 @@ display or FFI crate (enforced by `crates/plex-core/tests/workspace_contract.rs`
 
 Found at build time with pkg-config (`crates/plex-player/build.rs`,
 `crates/plex-cli/build.rs`), or through `MPV_DIR` for libmpv.
+
+libmpv's headers are checked at build time either way, but how the library is
+reached differs by platform (`crates/plex-player/src/api.rs`). On Linux and
+macOS it is linked, as before. On Windows nothing links it: `libmpv-2.dll` is
+loaded at run time with `libloading` (ISC, already in the lock file through
+glutin; now also a direct Windows dependency of `plex-player`), from the exe's
+own folder and System32 only, and every function is resolved once and the
+client API checked (`MPV_CLIENT_API_VERSION` 2.x, 2.0 or newer; 2.5 is what the
+build is made for). That is why a PC without the Vulkan runtime `libmpv-2.dll`
+imports now gets Chewvy's own dialog instead of the Windows loader's error, and
+why the Windows build needs only the headers from `MPV_DIR`, no import library.
 
 | component | role | upstream licence | in the packages |
 |---|---|---|---|

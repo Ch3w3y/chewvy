@@ -2461,6 +2461,7 @@ name = "plex-player"
 version = "0.4.0"
 dependencies = [
  "bindgen",
+ "libloading",
  "pkg-config",
  "plex-core",
  "raw-window-handle",

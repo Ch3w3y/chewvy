@@ -8,8 +8,11 @@
 //!    player crate cannot be built against an older/absent libmpv. `MPV_DIR` is
 //!    consulted first because the Windows/macOS packages ship `include/mpv/*.h`
 //!    plus an import library but no `.pc` file to probe (`PLEX_DISABLE_MPV_GUARD=1`
-//!    skips the whole guard). The probe also emits the `-lmpv` link directives
-//!    used by the display-free probe session (`src/probe.rs`) and the tests.
+//!    skips the whole guard). On Linux/macOS the probe also emits the `-lmpv`
+//!    link directives: the player's function table is filled from the linked
+//!    symbols there (`src/api.rs`). A Windows target links nothing - libmpv is
+//!    loaded at run time - so no import library is needed or looked for, and
+//!    `MPV_DIR` only has to provide the headers.
 //! 2. **Bindings.** The FFI is bindgen 0.72.1 output over the installed headers,
 //!    *committed* at `src/mpv_bindings.rs` so the routine `build/check/test`
 //!    gates need neither bindgen nor libclang. Regenerate explicitly with:
@@ -40,6 +43,12 @@ use std::path::{Path, PathBuf};
 /// Researched minimum libmpv; also the floor enforced on `MPV_DIR`.
 const MIN_MPV_VERSION: &str = "2.5.0";
 const MPV_PKG: &str = "mpv";
+/// Whether the crate links libmpv at build time: every target except Windows,
+/// which loads it at run time (`src/api.rs`).
+fn links_libmpv() -> bool {
+    env::var("CARGO_CFG_TARGET_OS").map_or(true, |os| os != "windows")
+}
+
 /// Names a linker resolves for `-lmpv` once the search directory is on its
 /// path: a MinGW import library (`libmpv.dll.a`, first in GNU ld's `-l` search
 /// order), an MSVC import library, or the shared object of a package that ships
@@ -116,6 +125,7 @@ fn emit_pkg_config_reruns() {
 fn probe_pkg_config() -> Vec<String> {
     match pkg_config::Config::new()
         .atleast_version(MIN_MPV_VERSION)
+        .cargo_metadata(links_libmpv())
         .probe(MPV_PKG)
     {
         Ok(lib) => {
@@ -143,6 +153,8 @@ fn probe_pkg_config() -> Vec<String> {
 /// `MPV_DIR` probe for a libmpv dev package laid out as
 /// `include/mpv/*.h` + import library (optionally under `lib/`), which is what
 /// the shinchiro Windows builds and the equivalent macOS/Linux tarballs ship.
+/// The import library is only looked for (and linked) when the target links
+/// libmpv ([`links_libmpv`]); a Windows target needs the headers alone.
 ///
 /// Returns the include directory to hand to bindgen.
 fn probe_mpv_dir(dir: &Path) -> Vec<String> {
@@ -178,6 +190,12 @@ fn probe_mpv_dir(dir: &Path) -> Vec<String> {
             dir.display(),
         );
     }
+    emit("PLEX_MPV_VERSION", &format!("{major}.{minor}.0"));
+    emit("PLEX_MPV_PKGCONFIG", "MPV_DIR");
+    emit("PLEX_MPV_INCLUDES", &include.display().to_string());
+    if !links_libmpv() {
+        return vec![include.display().to_string()];
+    }
     let link_dir = [dir.to_path_buf(), dir.join("lib")]
         .into_iter()
         .find(|cand| MPV_LIB_NAMES.iter().any(|name| cand.join(name).is_file()))
@@ -194,9 +212,6 @@ fn probe_mpv_dir(dir: &Path) -> Vec<String> {
         });
     println!("cargo:rustc-link-search=native={}", link_dir.display());
     println!("cargo:rustc-link-lib=dylib=mpv");
-    emit("PLEX_MPV_VERSION", &format!("{major}.{minor}.0"));
-    emit("PLEX_MPV_PKGCONFIG", "MPV_DIR");
-    emit("PLEX_MPV_INCLUDES", &include.display().to_string());
     emit("PLEX_MPV_LINK_PATHS", &link_dir.display().to_string());
     vec![include.display().to_string()]
 }

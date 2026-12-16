@@ -7,11 +7,15 @@
 //! callback, and `mpv_wait_event(handle, 0)` (never a blocking wait, never a busy
 //! poll of another kind).
 //!
-//! All `unsafe` in the crate lives in this module (plus the generated [`crate::ffi`]
-//! module); every block carries a `SAFETY:` note, and the module-level
-//! `#[allow(unsafe_code)]` below is what reconciles that with the workspace's
-//! `unsafe_code = "deny"` lint. `cargo clippy --all-targets -- -D warnings` fails
-//! if any *other* module grows unsafe code.
+//! Every libmpv call goes through the [`crate::api::Api`] function table, so
+//! this module never references a libmpv symbol directly (on Windows nothing
+//! links libmpv; it is loaded at run time).
+//!
+//! The `unsafe` here (as in [`crate::api`], [`crate::render_link`] and the
+//! generated [`crate::ffi`] module) is scoped; every block carries a `SAFETY:`
+//! note, and the module-level `#[allow(unsafe_code)]` below is what reconciles
+//! that with the workspace's `unsafe_code = "deny"` lint. `cargo clippy
+//! --all-targets -- -D warnings` fails if any *other* module grows unsafe code.
 
 #![allow(unsafe_code)]
 
@@ -22,6 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
+use crate::api::Api;
 use crate::commands::{Named, PropertyValue, Request, ValueKind};
 use crate::events::{EndReason, EventKind, Observed, PlayerError};
 use crate::ffi as mpv;
@@ -38,12 +43,12 @@ pub fn build_time_version() -> String {
 ///
 /// This is the only runtime API-version fact available without reading a
 /// property, which is why the probe records it instead of assuming the
-/// pkg-config string and the loaded library agree.
+/// pkg-config string and the loaded library agree. Read once, when
+/// [`crate::api::load`] resolved the library; `0` when it could not be loaded
+/// (or was refused), which no real libmpv reports.
 #[must_use]
 pub fn runtime_client_api_version() -> u64 {
-    // SAFETY: `mpv_client_api_version` takes no arguments, dereferences nothing
-    // and returns the version the loaded library was built with (client.h:266).
-    unsafe { mpv::mpv_client_api_version() as u64 }
+    crate::api::load().map_or(0, |api| api.client_api().packed())
 }
 
 /// Unpack a `MPV_CLIENT_API_VERSION` value.
@@ -81,10 +86,13 @@ impl RawEvent {
     /// (a real libmpv string, not our own label).
     #[must_use]
     pub fn mpv_name(&self) -> String {
+        let Ok(lib) = crate::api::load() else {
+            return format!("event#{}", self.event_id);
+        };
         // SAFETY: `mpv_event_name` returns a static string that libmpv documents
         // as valid forever and that must not be freed (client.h:1380-1388).
         unsafe {
-            let ptr = mpv::mpv_event_name(self.event_id);
+            let ptr = (lib.fns.mpv_event_name)(self.event_id);
             if ptr.is_null() {
                 return format!("event#{}", self.event_id);
             }
@@ -135,12 +143,15 @@ extern "C" fn wake(d: *mut c_void) {
 /// already called `mpv_render_context_free`.
 pub(crate) struct CorePin {
     handle: AtomicPtr<c_void>,
+    /// The table `mpv_destroy` is called through.
+    lib: &'static Api,
 }
 
 impl CorePin {
-    fn new(handle: *mut mpv::mpv_handle) -> Self {
+    fn new(handle: *mut mpv::mpv_handle, lib: &'static Api) -> Self {
         Self {
             handle: AtomicPtr::new(handle.cast()),
+            lib,
         }
     }
 }
@@ -153,7 +164,7 @@ impl Drop for CorePin {
             // exactly once: `FfiPlayer::drop` nulls it here when it destroys the
             // core itself, and this Drop nulls it when it does
             // (client.h:302-330, `mpv_destroy`).
-            unsafe { mpv::mpv_destroy(handle.cast()) };
+            unsafe { (self.lib.fns.mpv_destroy)(handle.cast()) };
             *handle = ptr::null_mut();
         }
     }
@@ -162,6 +173,8 @@ impl Drop for CorePin {
 /// The real libmpv-backed link (control path).
 pub struct FfiPlayer {
     handle: *mut mpv::mpv_handle,
+    /// The libmpv every call goes through ([`crate::api::load`]).
+    lib: &'static Api,
     /// The core's teardown owner (see [`CorePin`]).
     core: Arc<CorePin>,
     slot: Option<Arc<WakeSlot>>,
@@ -189,8 +202,9 @@ impl FfiPlayer {
     /// `waker` is sent to once per wakeup (used by the UI loop in milestone M5);
     /// pass `None` for headless use.
     ///
-    /// Fails with [`PlayerError::Unavailable`] when the version guard was skipped
-    /// or `mpv_create` returned NULL, so a build that bypassed the guard cannot
+    /// Fails with [`PlayerError::Unavailable`] when the version guard was skipped,
+    /// libmpv could not be loaded or was refused ([`crate::api::load`]), or
+    /// `mpv_create` returned NULL, so a build that bypassed the guard cannot
     /// quietly pretend it has a player.
     pub fn new(waker: Option<Sender<()>>) -> Result<Self, PlayerError> {
         let version = build_time_version();
@@ -201,10 +215,14 @@ impl FfiPlayer {
                     .to_owned(),
             });
         }
+        let lib = crate::api::load().map_err(|err| PlayerError::Unavailable {
+            version: version.clone(),
+            reason: err.to_string(),
+        })?;
         // SAFETY: `mpv_create` allocates the handle and takes no arguments; the
         // returned pointer is owned by this struct and freed in `Drop` after
         // `mpv_destroy` (client.h:272-300).
-        let handle = unsafe { mpv::mpv_create() };
+        let handle = unsafe { (lib.fns.mpv_create)() };
         if handle.is_null() {
             return Err(PlayerError::Unavailable {
                 version,
@@ -220,11 +238,12 @@ impl FfiPlayer {
         // (`slot_raw`), and keep our own `slot` strong ref. mpv guarantees the
         // callback is not called after it is unregistered (see `Drop`).
         unsafe {
-            mpv::mpv_set_wakeup_callback(handle, Some(wake), slot_raw);
+            (lib.fns.mpv_set_wakeup_callback)(handle, Some(wake), slot_raw);
         }
         Ok(Self {
             handle,
-            core: Arc::new(CorePin::new(handle)),
+            lib,
+            core: Arc::new(CorePin::new(handle, lib)),
             slot: Some(slot),
             slot_raw,
             version,
@@ -237,7 +256,7 @@ impl FfiPlayer {
     pub fn initialize_link(&mut self) -> Result<(), PlayerError> {
         // SAFETY: `self.handle` is a live handle created by `mpv_create` and is
         // not destroyed until `Drop`.
-        let code = unsafe { mpv::mpv_initialize(self.handle) };
+        let code = unsafe { (self.lib.fns.mpv_initialize)(self.handle) };
         if code != mpv::mpv_error_MPV_ERROR_SUCCESS {
             return Err(PlayerError::InitFailed {
                 code,
@@ -261,7 +280,7 @@ impl FfiPlayer {
         ptrs.push(ptr::null());
         // SAFETY: `ptrs` is a NULL-terminated array of C strings that outlive the
         // call; mpv copies what it needs; the handle is live until Drop.
-        let code = unsafe { mpv::mpv_command(self.handle, ptrs.as_mut_ptr()) };
+        let code = unsafe { (self.lib.fns.mpv_command)(self.handle, ptrs.as_mut_ptr()) };
         check(
             code,
             "mpv_command",
@@ -286,7 +305,8 @@ impl FfiPlayer {
         // SAFETY: `ptrs` is a NULL-terminated array of C strings that outlive the
         // call; mpv copies the arguments when it queues the command
         // (client.h:982-991); the handle is live until Drop.
-        let code = unsafe { mpv::mpv_command_async(self.handle, token, ptrs.as_mut_ptr()) };
+        let code =
+            unsafe { (self.lib.fns.mpv_command_async)(self.handle, token, ptrs.as_mut_ptr()) };
         check(
             code,
             "mpv_command_async",
@@ -306,7 +326,7 @@ impl FfiPlayer {
         // it queues the request without writing through `data`
         // (client.h:1096-1110); the handle is live until Drop.
         let code = unsafe {
-            mpv::mpv_set_property_async(
+            (self.lib.fns.mpv_set_property_async)(
                 self.handle,
                 token,
                 n.as_ptr(),
@@ -328,7 +348,7 @@ impl FfiPlayer {
         // SAFETY: `n` outlives the call (mpv copies the name); the format is a
         // header constant; the handle is live until Drop.
         let code = unsafe {
-            mpv::mpv_observe_property(
+            (self.lib.fns.mpv_observe_property)(
                 self.handle,
                 token,
                 n.as_ptr(),
@@ -350,7 +370,7 @@ impl FfiPlayer {
         // copied into owned Rust before returning, and `data` is only read as the
         // struct the event id documents (client.h:1242-1420).
         unsafe {
-            let event = mpv::mpv_wait_event(self.handle, 0.0);
+            let event = (self.lib.fns.mpv_wait_event)(self.handle, 0.0);
             if event.is_null() {
                 return None;
             }
@@ -408,6 +428,13 @@ impl FfiPlayer {
         self.handle
     }
 
+    /// The libmpv table this player calls through; a render context made from
+    /// it uses the same one.
+    #[must_use]
+    pub(crate) fn api(&self) -> &'static Api {
+        self.lib
+    }
+
     /// A hold on this core for a render context created from it.
     ///
     /// `mpv_render_context_create` takes the raw handle (`render.h:578`), which
@@ -424,7 +451,7 @@ impl FfiPlayer {
         let c = cstring(level)?;
         // SAFETY: `c` outlives this call (mpv copies the string), and the handle
         // is live.
-        let code = unsafe { mpv::mpv_request_log_messages(self.handle, c.as_ptr()) };
+        let code = unsafe { (self.lib.fns.mpv_request_log_messages)(self.handle, c.as_ptr()) };
         check(code, "mpv_request_log_messages", level)
     }
 
@@ -449,7 +476,8 @@ impl FfiPlayer {
         // the call (mpv copies the arguments when queuing the command), and the
         // handle is live (client.h:982-991). `as_mut_ptr` matches the bindgen
         // signature `*mut *const c_char`; mpv only reads the array.
-        let code = unsafe { mpv::mpv_command_async(self.handle, token, ptrs.as_mut_ptr()) };
+        let code =
+            unsafe { (self.lib.fns.mpv_command_async)(self.handle, token, ptrs.as_mut_ptr()) };
         check(code, "mpv_command_async", label)
     }
 
@@ -513,7 +541,7 @@ impl FfiPlayer {
         // request is queued and never writes through `data`
         // (client.h:1096-1110 `@param[in] data`).
         let code = unsafe {
-            mpv::mpv_set_property_async(
+            (self.lib.fns.mpv_set_property_async)(
                 self.handle,
                 token,
                 cname.as_ptr(),
@@ -530,7 +558,8 @@ impl PlayerLink for FfiPlayer {
         let (n, v) = (cstring(name)?, cstring(value)?);
         // SAFETY: both C strings outlive the call, which copies them; the handle
         // is live and still uninitialized for these option names.
-        let code = unsafe { mpv::mpv_set_option_string(self.handle, n.as_ptr(), v.as_ptr()) };
+        let code =
+            unsafe { (self.lib.fns.mpv_set_option_string)(self.handle, n.as_ptr(), v.as_ptr()) };
         check(code, "mpv_set_option_string", name)
     }
 
@@ -562,7 +591,9 @@ impl PlayerLink for FfiPlayer {
         };
         // SAFETY: `cname` outlives the call; `format` is a header constant; mpv
         // owns any memory it later delivers through this observation.
-        let code = unsafe { mpv::mpv_observe_property(self.handle, token, cname.as_ptr(), format) };
+        let code = unsafe {
+            (self.lib.fns.mpv_observe_property)(self.handle, token, cname.as_ptr(), format)
+        };
         check(code, "mpv_observe_property", property.name)
     }
 
@@ -573,7 +604,7 @@ impl PlayerLink for FfiPlayer {
         // field is read here and copied into safe Rust before returning
         // (client.h:1181-1190, 1242-1420).
         unsafe {
-            let event = mpv::mpv_wait_event(self.handle, 0.0);
+            let event = (self.lib.fns.mpv_wait_event)(self.handle, 0.0);
             if event.is_null() {
                 return None;
             }
@@ -659,7 +690,7 @@ impl Drop for FfiPlayer {
             // `wake` with our slot pointer after this point; mpv_destroy waits
             // for async work and stops delivering events (client.h:302-330).
             unsafe {
-                mpv::mpv_set_wakeup_callback(self.handle, None, ptr::null_mut());
+                (self.lib.fns.mpv_set_wakeup_callback)(self.handle, None, ptr::null_mut());
             }
             // A render context handed out by this player holds its own clone of
             // `self.core`; a count above 1 means at least one is still alive.
@@ -671,7 +702,7 @@ impl Drop for FfiPlayer {
                 self.handle = ptr::null_mut();
             } else {
                 // SAFETY: no other holder exists; this is the single destroy.
-                unsafe { mpv::mpv_destroy(self.handle) };
+                unsafe { (self.lib.fns.mpv_destroy)(self.handle) };
                 self.handle = ptr::null_mut();
                 self.core.handle.store(ptr::null_mut(), Ordering::Release);
             }
@@ -1059,7 +1090,8 @@ mod tests {
     /// null (a real handle would be destroyed by `FfiPlayer::drop` itself).
     #[test]
     fn corepin_drop_skips_the_destroy_when_the_handle_was_nulled() {
-        let pin = Arc::new(CorePin::new(ptr::null_mut()));
+        let lib = crate::api::load().expect("libmpv loads");
+        let pin = Arc::new(CorePin::new(ptr::null_mut(), lib));
         assert!(pin.handle.load(Ordering::Acquire).is_null());
         drop(pin); // must not call `mpv_destroy`; reaching this line is the point
     }
