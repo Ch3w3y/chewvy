@@ -7,6 +7,12 @@
 //! source's libraries grouped under one header naming that server, Settings at
 //! the foot. Search is a field under the wordmark, not an entry: its text is
 //! the query the Search screen answers.
+//!
+//! Below [`crate::ui::theme::layout::COMPACT_BELOW`] and in the TV layout the
+//! rail is a [`COMPACT_WIDTH`] strip of icons instead ([`Placement::compact`]):
+//! the mark, a button that widens it back to the full rail, Search, Home, one
+//! button per server whose menu lists its libraries, and Settings. Each icon
+//! names itself in a tooltip and takes Tab and Enter as the full rows do.
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Ui};
 
@@ -16,6 +22,10 @@ use crate::ui::{brand, chips, controls, glass, marks, theme};
 
 /// Sidebar width the shell reserves.
 pub const WIDTH: f32 = 248.0;
+/// The compact strip's width: an icon button and the padding either side.
+pub const COMPACT_WIDTH: f32 = 64.0;
+/// One icon button of the compact strip, square.
+const ICON_BUTTON: f32 = 44.0;
 /// Height of a main navigation row (Home, Settings).
 pub const ROW_HEIGHT: f32 = 38.0;
 /// Height of a library row under its server.
@@ -186,6 +196,58 @@ pub enum Choice {
     Rooms(Rect),
 }
 
+/// Where and how the rail is drawn this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Placement {
+    /// Draw the icon strip unless the user widened it.
+    pub compact: bool,
+    /// Clear space left of, above and below the rail, in points: the TV
+    /// layout's safe area. With any, the rail is a floating rounded panel
+    /// rather than a strip attached to the window's edges.
+    pub inset: [f32; 3],
+}
+
+impl Placement {
+    /// The width the rail's panel takes, its inset included, when it is
+    /// drawn `widened` or not.
+    #[must_use]
+    pub fn width(&self, widened: bool) -> f32 {
+        let rail = if self.compact && !widened {
+            COMPACT_WIDTH
+        } else {
+            WIDTH
+        };
+        self.inset[0] + rail
+    }
+}
+
+/// Whether the user widened the compact rail to its full rows. Kept per
+/// window in egui's memory: it is a passing choice, not a setting.
+#[must_use]
+pub fn widened(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(widened_id()))
+        .unwrap_or(false)
+}
+
+fn set_widened(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(widened_id(), on));
+}
+
+fn widened_id() -> egui::Id {
+    egui::Id::new("rail-widened")
+}
+
+/// The width the rail took this frame, its inset included: what a screen
+/// that places itself against the page (the status toast) starts from.
+#[must_use]
+pub fn drawn_width(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(drawn_id())).unwrap_or(WIDTH)
+}
+
+fn drawn_id() -> egui::Id {
+    egui::Id::new("rail-drawn-width")
+}
+
 /// Draw the sidebar as a fixed-width left panel. Answers with what the user
 /// chose this frame.
 ///
@@ -206,63 +268,153 @@ pub fn show(
     switcher: &Switcher<'_>,
     field: &mut Field<'_>,
     rooms: usize,
+    placement: Placement,
 ) -> Option<Choice> {
+    let ctx = root.ctx().clone();
+    // The keyboard's way to search (`/`, Ctrl+K) needs the field, which only
+    // the full rail has: it widens for it.
+    if placement.compact && *field.focus {
+        set_widened(&ctx, true);
+    }
+    let widened = placement.compact && widened(&ctx);
+    let strip = placement.compact && !widened;
+    let width = placement.width(widened);
+    ctx.data_mut(|d| d.insert_temp(drawn_id(), width));
+    let [inset_left, inset_top, inset_bottom] = placement.inset;
+    let floating = inset_left > 0.0 || inset_top > 0.0;
     let mut choice = None;
     egui::Panel::left("plex-nav")
-        .exact_size(WIDTH)
+        .exact_size(width)
         .resizable(false)
         .show_separator_line(false)
         .frame(egui::Frame::NONE)
         .show(root, |ui| {
             // The glass is added before anything the sidebar draws, so the blur
             // of the backdrop and hero art sits under its labels.
-            let panel = ui.max_rect();
-            // Reaching one point past the window's left, top and bottom edges,
-            // the glass's rim and sheen fall outside the window: only the
-            // rule along its right edge is drawn.
-            let glass = Rect::from_min_max(
-                panel.min - vec2(1.0, 1.0),
-                pos2(panel.max.x, panel.max.y + 1.0),
+            let whole = ui.max_rect();
+            let panel = Rect::from_min_max(
+                pos2(whole.min.x + inset_left, whole.min.y + inset_top),
+                pos2(whole.max.x, whole.max.y - inset_bottom),
             );
-            glass::panel(ui.painter(), glass, 0.0, theme::current().glass.rail);
-            ui.painter().vline(
-                panel.right() - 0.5,
-                panel.y_range(),
-                egui::Stroke::new(1.0, theme::palette().rule()),
-            );
+            if floating {
+                // Inside a television's safe area the rail is its own
+                // rounded pane, clear of every edge.
+                glass::panel(
+                    ui.painter(),
+                    panel,
+                    theme::CARD_RADIUS_U8 as f32 + 4.0,
+                    theme::current().glass.rail,
+                );
+            } else {
+                // Reaching one point past the window's left, top and bottom
+                // edges, the glass's rim and sheen fall outside the window:
+                // only the rule along its right edge is drawn.
+                let glass = Rect::from_min_max(
+                    panel.min - vec2(1.0, 1.0),
+                    pos2(panel.max.x, panel.max.y + 1.0),
+                );
+                glass::panel(ui.painter(), glass, 0.0, theme::current().glass.rail);
+                ui.painter().vline(
+                    panel.right() - 0.5,
+                    panel.y_range(),
+                    egui::Stroke::new(1.0, theme::palette().rule()),
+                );
+            }
+            let pad_x = if strip {
+                (COMPACT_WIDTH - ICON_BUTTON) / 2.0
+            } else {
+                PAD_X
+            };
             let inner = Rect::from_min_max(
-                pos2(panel.min.x + PAD_X, panel.min.y + PAD_TOP),
-                pos2(panel.max.x - PAD_X, panel.max.y - 18.0),
+                pos2(panel.min.x + pad_x, panel.min.y + PAD_TOP),
+                pos2(panel.max.x - pad_x, panel.max.y - 18.0),
             );
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(inner)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            choice = contents(
-                &mut child, entries, current, section, libraries, notes, switcher, field, rooms,
-            );
+            let rows = Rows {
+                entries,
+                current,
+                section,
+                libraries,
+                notes,
+                switcher,
+                rooms,
+            };
+            choice = if strip {
+                compact_contents(&mut child, &rows, field)
+            } else {
+                contents(&mut child, &rows, field, placement.compact)
+            };
         });
+    // A destination chosen from the widened rail puts it away again, so the
+    // page gets its room back; searching keeps it open for the field.
+    if widened
+        && matches!(
+            choice,
+            Some(
+                Choice::Go(_)
+                    | Choice::Server(_)
+                    | Choice::Connect(_)
+                    | Choice::AddSource
+                    | Choice::Rooms(_)
+            )
+        )
+    {
+        set_widened(&ctx, false);
+    }
     choice
 }
 
-/// The sidebar's rows, top to bottom, inside its padding.
-#[allow(clippy::too_many_arguments)]
+/// What the rail lists, as [`show`] was given it.
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    entries: &'a [Entry],
+    current: Option<&'a Entry>,
+    section: Option<&'a Entry>,
+    libraries: &'a [Library],
+    notes: &'a [String],
+    switcher: &'a Switcher<'a>,
+    rooms: usize,
+}
+
+/// The sidebar's rows, top to bottom, inside its padding. `narrowable` adds
+/// the button that puts a widened compact rail back to its strip.
 fn contents(
     ui: &mut Ui,
-    entries: &[Entry],
-    current: Option<&Entry>,
-    section: Option<&Entry>,
-    libraries: &[Library],
-    notes: &[String],
-    switcher: &Switcher<'_>,
+    rows: &Rows<'_>,
     field: &mut Field<'_>,
-    rooms: usize,
+    narrowable: bool,
 ) -> Option<Choice> {
+    let Rows {
+        entries,
+        current,
+        section,
+        libraries,
+        notes,
+        switcher,
+        rooms,
+    } = *rows;
     let mut choice = None;
     ui.spacing_mut().item_spacing.y = ROW_GAP;
     let (logo, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
     brand::wordmark(ui.painter(), logo.min.x + 8.0, logo.min.y + 16.0, 20.0);
+    if narrowable {
+        let button = Rect::from_center_size(
+            pos2(logo.max.x - ICON_BUTTON / 2.0 + 6.0, logo.min.y + 16.0),
+            vec2(ICON_BUTTON - 8.0, ICON_BUTTON - 8.0),
+        );
+        let response = ui
+            .interact(button, ui.id().with("rail-narrow"), Sense::click())
+            .on_hover_text("Make the sidebar narrow");
+        let response = crate::ui::cards::pointer(response);
+        icon_face(ui, &response, Icon::ChevronLeft, false);
+        if response.clicked() {
+            set_widened(ui.ctx(), false);
+        }
+    }
     if let Some(asked) = switch_row(ui, switcher) {
         choice = Some(asked);
     }
@@ -335,6 +487,174 @@ fn contents(
         );
     }
     choice.or(opened)
+}
+
+/// The compact strip, top to bottom: the mark, the button that widens the
+/// rail, Search, Home, one button per server (its menu lists the server's
+/// libraries, and the Plex server's rooms), and Settings at the foot.
+fn compact_contents(ui: &mut Ui, rows: &Rows<'_>, field: &mut Field<'_>) -> Option<Choice> {
+    let Rows {
+        entries,
+        current,
+        section,
+        libraries,
+        notes: _,
+        switcher: _,
+        rooms,
+    } = *rows;
+    let mut choice = None;
+    ui.spacing_mut().item_spacing.y = ROW_GAP + 4.0;
+    let (logo, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    let size = 26.0;
+    let left = logo.center().x - size / 2.0;
+    brand::mark(ui.painter(), left, logo.min.y + 16.0, size);
+
+    let widen = icon_button(ui, Icon::ChevronRight, false, "Show the full sidebar");
+    if widen.clicked() {
+        set_widened(ui.ctx(), true);
+    }
+    // Search needs the field: it widens the rail with the focus in the field.
+    let searching = matches!(current, Some(Entry::Search));
+    let search = icon_button(ui, Icon::Search, searching, "Search everything");
+    if search.clicked() {
+        set_widened(ui.ctx(), true);
+        *field.focus = true;
+        if !searching {
+            choice = Some(Choice::Go(Entry::Search));
+        }
+    }
+    ui.add_space(8.0);
+    for entry in entries.iter().filter(|e| matches!(e, Entry::Home)) {
+        let home = icon_button(ui, Icon::Home, section == Some(entry), entry.label());
+        if home.clicked() && current != Some(entry) {
+            choice = Some(Choice::Go(entry.clone()));
+        }
+    }
+    let rows: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| matches!(e, Entry::Section { .. }))
+        .collect();
+    let groups = headers(libraries);
+    for (group, (start, origin, server)) in groups.iter().enumerate() {
+        let end = groups
+            .get(group + 1)
+            .map_or(libraries.len(), |(next, _, _)| *next);
+        let held: Vec<&Entry> = (*start..end).filter_map(|i| rows.get(i).copied()).collect();
+        let lit = held.iter().any(|entry| section == Some(*entry));
+        if let Some(asked) = server_button(ui, origin, server, &held, lit, section, rooms) {
+            choice = Some(asked);
+        }
+    }
+    let footer = ICON_BUTTON + 12.0 + ROW_GAP;
+    let rest = (ui.available_height() - footer).max(0.0);
+    ui.add_space(rest);
+    let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
+    ui.painter().hline(
+        rule.x_range(),
+        rule.top(),
+        egui::Stroke::new(1.0, theme::palette().rule()),
+    );
+    for entry in entries.iter().filter(|e| matches!(e, Entry::Settings)) {
+        let settings = icon_button(ui, Icon::Settings, section == Some(entry), entry.label());
+        if settings.clicked() && current != Some(entry) {
+            choice = Some(Choice::Go(entry.clone()));
+        }
+    }
+    choice
+}
+
+/// One server of the compact strip: its mark, lit when one of its libraries
+/// is in view, and a menu of those libraries (and, for Plex, the rooms the
+/// account is in).
+fn server_button(
+    ui: &mut Ui,
+    origin: &Origin,
+    server: &str,
+    held: &[&Entry],
+    lit: bool,
+    section: Option<&Entry>,
+    rooms: usize,
+) -> Option<Choice> {
+    let name = if server.is_empty() {
+        origin.label()
+    } else {
+        server
+    };
+    let response = ui
+        .allocate_response(vec2(ICON_BUTTON, ICON_BUTTON), Sense::click())
+        .on_hover_text(format!("{name}: libraries"));
+    let slot = chips::Slot {
+        rect: response.rect,
+        response: crate::ui::cards::pointer(response),
+    };
+    let mut choice = None;
+    let open = chips::menu(&slot, |ui| {
+        // As wide as a full rail's row, not as the page beside the strip.
+        ui.set_width(WIDTH - 2.0 * PAD_X);
+        ui.spacing_mut().item_spacing.y = ROW_GAP;
+        menu_caption(ui, origin);
+        for entry in held {
+            let here = section == Some(*entry);
+            if chips::menu_row(ui, entry.label(), here) && !here {
+                choice = Some(Choice::Go((*entry).clone()));
+            }
+        }
+        if origin == &Origin::Plex
+            && rooms > 0
+            && chips::menu_row(ui, &format!("Watch together · {rooms}"), false)
+        {
+            choice = Some(Choice::Rooms(slot.rect));
+        }
+    });
+    let rect = slot.rect;
+    paint_face(ui, &slot.response, rect, lit || open);
+    let mark = marks::source_width(origin, 10.0);
+    marks::paint_source(
+        ui.painter(),
+        origin,
+        rect.center().x - mark / 2.0,
+        rect.center().y,
+        10.0,
+    );
+    choice
+}
+
+/// One icon button of the compact strip, lit when `selected`, its `tip` its
+/// name for the pointer and for a screen reader.
+fn icon_button(ui: &mut Ui, glyph: Icon, selected: bool, tip: &str) -> egui::Response {
+    let response = ui
+        .allocate_response(vec2(ICON_BUTTON, ICON_BUTTON), Sense::click())
+        .on_hover_text(tip);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
+    let response = crate::ui::cards::pointer(response);
+    icon_face(ui, &response, glyph, selected);
+    response
+}
+
+/// A strip button's wash, icon and focus ring.
+fn icon_face(ui: &Ui, response: &egui::Response, glyph: Icon, selected: bool) {
+    let rect = response.rect;
+    paint_face(ui, response, rect, selected);
+    let ink = if selected {
+        theme::palette().accent
+    } else {
+        theme::palette().nav
+    };
+    icon::paint(ui.painter(), glyph, Size::Regular, rect.center(), ink);
+}
+
+/// The wash under a strip button and its focus ring.
+fn paint_face(ui: &Ui, response: &egui::Response, rect: Rect, selected: bool) {
+    let fill = if selected {
+        theme::palette().wash(SELECTED)
+    } else if response.hovered() {
+        theme::palette().wash(HOVER)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, theme::CARD_RADIUS, fill);
+    controls::ring_when_focused(ui.painter(), response, rect, RADIUS);
 }
 
 /// The source switcher: one row naming the server in front, which opens the

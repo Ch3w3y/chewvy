@@ -92,13 +92,14 @@ impl Ui {
             .id_salt("sources-page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_max_width(super::app_settings::COLUMN);
-                crate::ui::legible::label(ui, RichText::new("Sources").heading());
-                crate::ui::legible::label(
-                    ui,
-                    theme::secondary("Accounts and servers this app can play from"),
-                );
-                self.sources_list(ui);
+                super::app_settings::column(ui, |ui| {
+                    crate::ui::legible::label(ui, RichText::new("Sources").heading());
+                    crate::ui::legible::label(
+                        ui,
+                        theme::secondary("Accounts and servers this app can play from"),
+                    );
+                    self.sources_list(ui);
+                });
             });
     }
 

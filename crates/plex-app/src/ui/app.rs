@@ -15,6 +15,7 @@ use crate::player::{self, PlayRequest};
 use crate::source::{Library, Origin};
 use crate::ui::player::Overlay;
 use crate::ui::rail::{self, Entry};
+use crate::ui::theme::layout::{self as tokens, Density};
 use crate::ui::{grid, home, images, settings, theme};
 use crate::watch::{Ask, Cmd, Ev};
 
@@ -168,6 +169,21 @@ pub struct Ui {
     update_prompt: bool,
     /// The photograph behind the glass and the library art it may show.
     backgrounds: background::Backgrounds,
+    /// The layout this run draws in: the stored choice unless `--tv` or
+    /// `CHEWVY_LAYOUT` overrode it, until F10 or Settings choose again.
+    layout: settings::Layout,
+    /// Where [`Self::layout`] came from.
+    layout_source: shell_layout::Source,
+    /// The TV layout put the window full screen, so leaving it restores the
+    /// window; a window the user made full screen stays so.
+    made_fullscreen: bool,
+    /// The first frame has applied what the run starts with.
+    started: bool,
+    /// A key (Enter or Space) was pressed this frame: a page it opens takes
+    /// the focus on its main action.
+    keyed: bool,
+    /// A screen was entered this frame.
+    entered: bool,
 }
 
 impl Ui {
@@ -220,7 +236,28 @@ impl Ui {
             update_dismissed: false,
             update_prompt: false,
             backgrounds: background::Backgrounds::new(),
+            layout: settings::Layout::Desktop,
+            layout_source: shell_layout::Source::Stored,
+            made_fullscreen: false,
+            started: false,
+            keyed: false,
+            entered: false,
         }
+        .with_layout()
+    }
+
+    /// The layout the run starts in: `--tv` over `CHEWVY_LAYOUT` over the
+    /// stored choice.
+    fn with_layout(mut self) -> Self {
+        let env = std::env::var(shell_layout::ENV).ok();
+        let (layout, source) =
+            shell_layout::resolve(shell_layout::flag(), env.as_deref(), self.settings.layout);
+        if source != shell_layout::Source::Stored {
+            log::info!("ui: the {} layout for this run", layout.key());
+        }
+        self.layout = layout;
+        self.layout_source = source;
+        self
     }
 
     fn send(&self, cmd: Cmd) {
@@ -461,6 +498,7 @@ impl Ui {
             self.history.leave(&from);
         }
         self.current = Some(to.clone());
+        self.entered = true;
         self.card_focus = None;
         self.search.focus = None;
         self.status = String::new();
@@ -509,24 +547,22 @@ impl Ui {
     }
 
     pub(crate) fn draw(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        // Before any screen: the density every screen reads, and the zoom
+        // and full screen it implies.
+        self.frame_layout(&ctx);
+        self.keyed =
+            ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        self.entered = false;
         self.drain_events();
         // Background threads wake the window when they have something; no
         // timer redraws an idle screen.
         crate::watch::register_window(root.ctx());
         self.artwork.drain(root.ctx());
         // The window's own chrome: drag strip and resize edges under every
-        // panel, the buttons over them (during playback only near the top).
+        // panel. Its buttons are drawn last ([`Self::finish_frame`]), so Tab
+        // reaches the page before them.
         crate::ui::chrome::behind(root);
-        let near_top = root
-            .ctx()
-            .input(|i| i.pointer.hover_pos().is_some_and(|p| p.y < 96.0));
-        // A fullscreen player has its own way out (its button, F, Esc), so the
-        // window buttons stay off the picture there.
-        let fullscreen = crate::ui::player::is_fullscreen(root.ctx());
-        crate::ui::chrome::controls(
-            root.ctx(),
-            !player::is_active() || (near_top && !fullscreen),
-        );
         // F11 is fullscreen on every screen; the player also answers F.
         if root.ctx().input(|i| i.key_pressed(egui::Key::F11)) {
             crate::ui::player::toggle_fullscreen(root.ctx());
@@ -549,6 +585,7 @@ impl Ui {
         // video behind and its controls on top.
         if player::is_active() {
             self.draw_playback(root);
+            self.finish_frame(&ctx);
             return;
         }
         // A start queued behind the previous item's core keeps the black
@@ -556,6 +593,7 @@ impl Ui {
         let waiting = player::queued(|_| ()).is_some().then_some("Loading…");
         if let Some(label) = self.handoff.as_deref().or(waiting) {
             playback::handoff_screen(root, label);
+            self.finish_frame(&ctx);
             return;
         }
         // Browsing sits on the blurred, dimmed copy of the backdrop; the hero
@@ -574,6 +612,7 @@ impl Ui {
 
         if matches!(self.screen, Screen::Connected) {
             self.status_toast(root.ctx());
+            self.tv_offer(&ctx);
         }
 
         match &self.screen {
@@ -582,104 +621,234 @@ impl Ui {
                     .frame(egui::Frame::NONE)
                     .show(root, |ui| self.sign_in(ui));
             }
-            Screen::Connected => {
-                let libraries = self.libraries();
-                let entries = rail::entries(&libraries);
-                let rooms = self.room_count();
-                let held: Vec<rail::SwitcherServer> = self
-                    .sources
-                    .jellyfin
-                    .iter()
-                    .map(|server| rail::SwitcherServer {
-                        id: server.server_id.clone(),
-                        name: server.name.clone(),
-                        answering: self.jellyfin.iter().any(|library| {
-                            library.origin.server_id() == Some(server.server_id.as_str())
-                        }),
-                    })
-                    .collect();
-                let switcher = rail::Switcher {
-                    plex: &self.server_choices,
-                    connected: &self.server,
-                    jellyfin: &held,
-                };
-                let mut field = rail::Field {
-                    query: &mut self.query,
-                    reported: &mut self.rail_query,
-                    focus: &mut self.focus_search,
-                    typed: false,
-                };
-                let selection = rail::show(
-                    root,
-                    &entries,
-                    self.current.as_ref(),
-                    match &self.current {
-                        Some(Entry::Detail { .. } | Entry::Sources) => self.history.owning(),
-                        _ => self.current.as_ref(),
-                    },
-                    &libraries,
-                    &self.jellyfin_notes,
-                    &switcher,
-                    &mut field,
-                    rooms,
-                );
-                // The field reports its own focus, which is what gates this
-                // frame's card selection and the next frame's Browse keys.
-                self.typing |= field.typed;
-                match selection {
-                    Some(rail::Choice::Go(entry)) => self.go(entry),
-                    Some(rail::Choice::Rooms(row)) => {
-                        self.open_rooms(together::Subject::Rooms, row);
-                    }
-                    Some(rail::Choice::Connect(index)) => {
-                        if let Some(name) = self.server_choices.get(index) {
-                            self.status = format!("Connecting to {name}…");
-                        }
-                        self.send(Cmd::Connect(index));
-                    }
-                    Some(rail::Choice::Server(id)) => {
-                        let first = libraries
-                            .iter()
-                            .find(|library| library.origin.server_id() == Some(id.as_str()));
-                        if let Some(library) = first {
-                            self.go(Entry::Section {
-                                id: library.id.clone(),
-                                title: library.title.clone(),
-                            });
-                        }
-                    }
-                    Some(rail::Choice::AddSource) => self.add_source(),
-                    Some(rail::Choice::Search { query, submitted }) => {
-                        self.rail_search(&query, submitted);
-                    }
-                    None => {}
-                }
-                // The page gutters: content starts a gutter in from the rail
-                // and stops a gutter short of the window's right edge, so the
-                // last grid column never touches it. Home's hero runs up to the
-                // window's top edge, and a detail page's art does too under its Back
-                // row; every other page clears the window buttons.
-                let top = if matches!(
-                    self.current,
-                    Some(Entry::Home | Entry::Detail { .. } | Entry::Sources)
-                ) {
-                    0
-                } else {
-                    theme::PAGE_TOP as i8
-                };
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                        left: theme::PAGE_GUTTER as i8,
-                        right: theme::PAGE_GUTTER as i8,
-                        top,
-                        bottom: 0,
-                    }))
-                    .show(root, |ui| self.center(ui));
-            }
+            Screen::Connected => self.connected(root),
         }
         // Every screen but the player can offer an update, sign-in included.
         self.update_overlays(root.ctx());
-        crate::ui::controls::ring_the_rest(root.ctx());
+        self.finish_frame(&ctx);
+    }
+
+    /// The end of every frame, whichever screen drew it.
+    ///
+    /// The window buttons are registered here, after every screen, because
+    /// egui gives the Tab key to widgets in the order they are registered:
+    /// drawn first, they were the first three stops on every screen, one Enter
+    /// from closing the app. They are in a foreground area, so they still sit
+    /// above everything.
+    fn finish_frame(&mut self, ctx: &egui::Context) {
+        // A page entered by Enter or Space takes the focus on its main action;
+        // one entered by the pointer, or left before its button was drawn,
+        // withdraws the request.
+        if self.entered {
+            // Only Home and a detail page have one main action to land on.
+            let primary = matches!(self.current, Some(Entry::Home | Entry::Detail { .. }));
+            if self.keyed && primary {
+                crate::ui::overlay::focus_primary_next(ctx);
+            } else {
+                crate::ui::overlay::cancel_focus_request(ctx);
+            }
+        }
+        let near_top = ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y < 96.0));
+        // A fullscreen player has its own way out (its button, F, Esc), so the
+        // window buttons stay off the picture there.
+        let fullscreen = crate::ui::player::is_fullscreen(ctx);
+        // The TV layout is full screen and driven from across the room: the
+        // buttons are drawn only if the window is not full screen after all,
+        // so it can still be closed.
+        let tv = tokens::density(ctx) == Density::TenFoot;
+        let shown = if player::is_active() {
+            near_top && !fullscreen
+        } else {
+            !(tv && fullscreen)
+        };
+        crate::ui::chrome::controls(ctx, shown);
+        crate::ui::controls::ring_the_rest(ctx);
+    }
+
+    /// The connected shell: the rail and the page beside it.
+    fn connected(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        let density = tokens::density(&ctx);
+        let screen = ctx.content_rect();
+        let safe = tokens::safe_area(screen, density.overscan());
+        let tv = density == Density::TenFoot;
+        let compact = tv || tokens::Class::of(screen.width()) == tokens::Class::Compact;
+        let placement = rail::Placement {
+            compact,
+            inset: if tv {
+                [
+                    safe.min.x - screen.min.x,
+                    safe.min.y - screen.min.y,
+                    screen.max.y - safe.max.y,
+                ]
+            } else {
+                [0.0; 3]
+            },
+        };
+        let libraries = self.libraries();
+        let entries = rail::entries(&libraries);
+        let rooms = self.room_count();
+        let held: Vec<rail::SwitcherServer> =
+            self.sources
+                .jellyfin
+                .iter()
+                .map(|server| rail::SwitcherServer {
+                    id: server.server_id.clone(),
+                    name: server.name.clone(),
+                    answering: self.jellyfin.iter().any(|library| {
+                        library.origin.server_id() == Some(server.server_id.as_str())
+                    }),
+                })
+                .collect();
+        let switcher = rail::Switcher {
+            plex: &self.server_choices,
+            connected: &self.server,
+            jellyfin: &held,
+        };
+        let mut field = rail::Field {
+            query: &mut self.query,
+            reported: &mut self.rail_query,
+            focus: &mut self.focus_search,
+            typed: false,
+        };
+        let selection = rail::show(
+            root,
+            &entries,
+            self.current.as_ref(),
+            match &self.current {
+                Some(Entry::Detail { .. } | Entry::Sources) => self.history.owning(),
+                _ => self.current.as_ref(),
+            },
+            &libraries,
+            &self.jellyfin_notes,
+            &switcher,
+            &mut field,
+            rooms,
+            placement,
+        );
+        // The field reports its own focus, which is what gates this
+        // frame's card selection and the next frame's Browse keys.
+        self.typing |= field.typed;
+        match selection {
+            Some(rail::Choice::Go(entry)) => self.go(entry),
+            Some(rail::Choice::Rooms(row)) => {
+                self.open_rooms(together::Subject::Rooms, row);
+            }
+            Some(rail::Choice::Connect(index)) => {
+                if let Some(name) = self.server_choices.get(index) {
+                    self.status = format!("Connecting to {name}…");
+                }
+                self.send(Cmd::Connect(index));
+            }
+            Some(rail::Choice::Server(id)) => {
+                let first = libraries
+                    .iter()
+                    .find(|library| library.origin.server_id() == Some(id.as_str()));
+                if let Some(library) = first {
+                    self.go(Entry::Section {
+                        id: library.id.clone(),
+                        title: library.title.clone(),
+                    });
+                }
+            }
+            Some(rail::Choice::AddSource) => self.add_source(),
+            Some(rail::Choice::Search { query, submitted }) => {
+                self.rail_search(&query, submitted);
+            }
+            None => {}
+        }
+        // The page gutters: content starts a gutter in from the rail and
+        // stops a gutter short of the window's right edge, so the last grid
+        // column never touches it, and past `CONTENT_MAX` the column stays
+        // that wide and centred. Home's hero runs up to the window's top
+        // edge, and a detail page's art does too under its Back row; every
+        // other page clears the window buttons. In the TV layout every other
+        // page starts inside the safe area; the hero keeps its text further
+        // down than that already.
+        let top = if matches!(self.current, Some(Entry::Home)) {
+            0.0
+        } else if tv {
+            safe.min.y - screen.min.y
+        } else if matches!(
+            self.current,
+            Some(Entry::Home | Entry::Detail { .. } | Entry::Sources)
+        ) {
+            0.0
+        } else {
+            theme::PAGE_TOP
+        };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(root, |ui| {
+                let panel = ui.max_rect();
+                let least = shell_layout::least_gutters(density, screen.max.x - safe.max.x);
+                let gutters = shell_layout::capped(panel.width(), least);
+                let page = shell_layout::page_rect(panel, gutters, top);
+                // The gutters belong to the page: the wheel over them scrolls
+                // it, as it would over the page itself.
+                forward_gutter_wheel(ui, panel, page);
+                let mut inner = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(page)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                self.center(&mut inner);
+            });
+    }
+
+    /// The layout for this frame, before any screen draws: F10, the zoom
+    /// keys, the density every screen reads, the zoom it is drawn at, and
+    /// full screen for a run that starts in the TV layout.
+    fn frame_layout(&mut self, ctx: &egui::Context) {
+        // The zoom keys step the stored Interface size instead of egui's own
+        // unremembered factor, which would be overwritten every frame.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F10)) {
+            self.choose_layout(ctx, self.layout.toggled());
+        }
+        if let Some(size) = zoom_keys(ctx, self.settings.interface_size) {
+            self.set_settings(|stored| stored.interface_size = size);
+        }
+        let density = shell_layout::density(self.layout);
+        tokens::set_density(ctx, density);
+        let native = ctx
+            .input(|i| i.viewport().native_pixels_per_point)
+            .unwrap_or(1.0);
+        let physical_height = ctx.content_rect().height() * ctx.pixels_per_point();
+        ctx.set_zoom_factor(shell_layout::zoom(
+            self.settings.interface_size,
+            density,
+            physical_height,
+            native,
+        ));
+        if !std::mem::replace(&mut self.started, true) && self.layout == settings::Layout::Tv {
+            self.enter_fullscreen(ctx);
+        }
+    }
+
+    /// Switch to `layout` for this run and store it: F10 and the Settings row
+    /// both end a `--tv` or `CHEWVY_LAYOUT` override.
+    pub(super) fn choose_layout(&mut self, ctx: &egui::Context, layout: settings::Layout) {
+        self.layout = layout;
+        self.layout_source = shell_layout::Source::Stored;
+        self.set_settings(|stored| stored.layout = layout);
+        match layout {
+            settings::Layout::Tv => self.enter_fullscreen(ctx),
+            settings::Layout::Desktop => {
+                if std::mem::take(&mut self.made_fullscreen) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+            }
+        }
+    }
+
+    /// The TV layout is full screen; a window already full screen is left as
+    /// the user made it.
+    fn enter_fullscreen(&mut self, ctx: &egui::Context) {
+        if !crate::ui::player::is_fullscreen(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            self.made_fullscreen = true;
+        }
     }
 
     /// The central panel for the selected rail entry.
@@ -765,6 +934,68 @@ impl Ui {
         }
     }
 
+    /// The one-time offer of the TV layout, when the window has gone full
+    /// screen on what looks like a television drawn at desk size
+    /// ([`shell_layout::looks_like_a_tv`]). Either answer is final.
+    fn tv_offer(&mut self, ctx: &egui::Context) {
+        if self.settings.tv_offered || self.layout == settings::Layout::Tv {
+            return;
+        }
+        // Read apart from the input: the context is not re-entrant.
+        let pixels_per_point = ctx.pixels_per_point();
+        let looks = ctx.input(|i| {
+            let viewport = i.viewport();
+            shell_layout::looks_like_a_tv(
+                viewport.fullscreen.unwrap_or(false),
+                viewport.monitor_size,
+                pixels_per_point,
+                viewport.native_pixels_per_point,
+            )
+        });
+        if !looks {
+            return;
+        }
+        let mut answer = None;
+        egui::Area::new(egui::Id::new("tv-offer"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0))
+            .show(ctx, |ui| {
+                app_settings::section_panel(ui, "Using a television?", |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(theme::secondary(
+                        "The TV layout draws everything larger for viewing from across \
+                         the room, and keeps clear of the screen's edges. F10 switches \
+                         back at any time.",
+                    ));
+                    ui.add_space(theme::SPACING_BASE);
+                    ui.horizontal(|ui| {
+                        let switch = crate::ui::controls::Button::new(
+                            crate::ui::controls::Kind::Primary,
+                            "Switch to the TV layout",
+                        )
+                        .show(ui);
+                        if switch.clicked() {
+                            answer = Some(true);
+                        }
+                        let later = crate::ui::controls::Button::new(
+                            crate::ui::controls::Kind::Secondary,
+                            "Not now",
+                        )
+                        .show(ui);
+                        if later.clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            });
+        if let Some(switch) = answer {
+            self.set_settings(|stored| stored.tv_offered = true);
+            if switch {
+                self.choose_layout(ctx, settings::Layout::Tv);
+            }
+        }
+    }
+
     /// The Back affordance, in its own [`BACK_ROW`] so the page under it
     /// starts at the same height whether or not there is anywhere to go back.
     fn back_button(&mut self, ui: &mut egui::Ui) {
@@ -806,6 +1037,8 @@ mod hdr;
 mod playback;
 #[path = "app/resume.rs"]
 mod resume;
+#[path = "app/layout.rs"]
+pub(crate) mod shell_layout;
 #[path = "app/sign_in.rs"]
 mod sign_in;
 
@@ -829,6 +1062,58 @@ mod rooms;
 
 #[path = "app/update.rs"]
 mod app_update;
+
+/// The interface size Ctrl + plus, Ctrl + minus or Ctrl + 0 asks for this
+/// frame, if one was pressed: the next offered size up or down, or 100%.
+fn zoom_keys(
+    ctx: &egui::Context,
+    size: settings::InterfaceSize,
+) -> Option<settings::InterfaceSize> {
+    use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
+    let pressed = |shortcut| ctx.input_mut(|i| i.consume_shortcut(&shortcut));
+    let asked = if pressed(ZOOM_RESET) {
+        settings::InterfaceSize::NORMAL
+    } else if pressed(ZOOM_IN) || pressed(ZOOM_IN_SECONDARY) {
+        size.larger()
+    } else if pressed(ZOOM_OUT) {
+        size.smaller()
+    } else {
+        return None;
+    };
+    (asked != size).then_some(asked)
+}
+
+/// Scroll the page with a wheel turned over its gutters.
+///
+/// The gutters are outside every page's scroll area, which only answers the
+/// wheel over itself, so the wheel was dead in the 48 points beside the
+/// window's right edge, where a scroll bar is looked for. What the wheel
+/// moved there is handed to the first vertical scroll area that finishes
+/// this frame, which is the page's own: a shelf scrolls sideways only, and
+/// takes nothing.
+fn forward_gutter_wheel(ui: &egui::Ui, panel: egui::Rect, page: egui::Rect) {
+    let Some(pointer) = ui.ctx().pointer_hover_pos() else {
+        return;
+    };
+    if !panel.contains(pointer) || page.contains(pointer) || ui.ctx().dragged_id().is_some() {
+        return;
+    }
+    // Over something else drawn on top (a menu, a notice), the wheel is its.
+    if ui.ctx().layer_id_at(pointer) != Some(ui.layer_id()) {
+        return;
+    }
+    let delta = ui.ctx().input_mut(|i| {
+        let y = i.smooth_scroll_delta.y;
+        i.smooth_scroll_delta.y = 0.0;
+        y
+    });
+    if delta != 0.0 {
+        ui.scroll_with_delta_animation(
+            egui::vec2(0.0, delta),
+            egui::style::ScrollAnimation::none(),
+        );
+    }
+}
 
 #[cfg(test)]
 #[path = "app/room_tests.rs"]

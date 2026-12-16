@@ -14,6 +14,9 @@ pub mod theme;
 
 /// The app screens, the rail-selected content area and the back history.
 pub(crate) mod app;
+
+/// Start this run in the TV layout (`--tv`), without storing it.
+pub use app::shell_layout::request_tv_layout;
 /// The aurora photograph behind every screen.
 pub(crate) mod backdrop;
 pub(crate) mod bleed;
