@@ -482,6 +482,54 @@ code are the rail's edge rule, a shelf's remembered column, the grid's rows
 that are not laid out (it is virtualised, so the next row down may not exist
 as a widget yet), and the player.
 
+### What is implemented
+
+The focus model and the navigation map are in `ui/tenfoot.rs` (the engine)
+and `ui/tenfoot/nav.rs` (the rules, as pure functions with tests). It works
+at both densities; the ten-foot density adds the "always focused" rule, the
+rail on Escape and the distance ring.
+
+How it differs from the sketch above:
+
+- **Its own choice of direction, not egui's.** egui's `move_focus` picks by
+  a 90-degree cone and distance with no memory and no edges, and cannot be
+  asked for a candidate. The engine keeps its own list of the frame's
+  focusable rectangles and moves egui's focus itself, so Tab, a screen reader
+  and the arrows still agree on where the focus is. No screen lists its
+  controls: the focus ring's functions (`controls::ring_when_focused`,
+  `cards::focus_ring`) register whatever calls them.
+- **Groups, where position is not enough.** A screen brackets controls with
+  `tenfoot::enter`/`leave`: a shelf and a row of buttons are rows (Left and
+  Right step in the order drawn, Right at the end stays), the episodes and
+  the rail are columns, a menu, a dialog and the Watch Together panel are
+  traps, and a shelf's pager arrows and the hero's dots are left to the
+  pointer. The rail is entered sideways only, so Up from a page's top row
+  never lands in it.
+- **The grid keeps its selection.** The posters are virtualised, so the grid
+  still moves a selection of its own; what changed is that the selection and
+  egui's focus are now one thing (whichever moved last wins), a row out of
+  view is scrolled to, the cards' ids no longer change as the grid scrolls,
+  and the grid hands the focus to the engine at its edges.
+- **Memory.** Each shelf, the seasons row and the player's button row
+  remember their control; each history entry remembers its focus, and a
+  library also remembers its poster by `ratingKey`, because coming back to a
+  library reads its pages again.
+
+| Design point | State |
+|---|---|
+| Focus ring sized for distance | Done: 3 points wide, 3 off the control, on a dark backing line; 4 on cards. |
+| Default focus per screen | Done for Home, a library and a title's page. Settings and Sources take their first control. |
+| Focus memory per screen, restored by Back | Done. |
+| Shelf remembers its column | Done. |
+| Scroll follows the focus inside the safe area | Done: 40 points clear of the scroll area's edge, more where the area runs under the overscan margin; a shelf arrives whole, title and captions included. |
+| Menus and dialogs trap the focus and give it back | Done. "Left closes a menu" is not. |
+| Rail edge rule; Esc on a top-level page goes to the rail | Done. Back as the app implements it today swaps between the last two screens, so "nowhere to go back to" is only true before the first navigation. Quit from the rail is not done. |
+| Player: seek, show controls, OK, Back | Done, with the held-key seek steps. The transport buttons are 48 points, not 56; the seek bar's thickness and the time labels are unchanged. |
+| Targets of 48 points | Chips, menu rows, option rows, segmented choices, switch rows and the player's buttons. Buttons (40 and 44), quiet buttons (32) and the rail's rows (32) keep their heights, which their callers lay out by; the mode's zoom draws them at 48 pixels or more on a 1080p screen. |
+| Focused card grows, its row dims | Not done. |
+| Search from a remote | The field is reachable (Up in the rail, or `/`); Enter runs the search and moves the focus to the first result. The results still move their own selection, apart from the focus engine, and there is no on-screen keyboard. |
+| Game pad, media keys, CEC | Not done: anything that arrives as arrow keys, Enter and Escape works. |
+
 ## 6. Integrations in the interface
 
 - **Sources.** The first-run choice, the Jellyfin address step and the
@@ -538,9 +586,11 @@ as a widget yet), and the player.
 12. `Density` in settings, `--tv`, F10; zoom from `ten_foot_zoom`; full
     screen; no window chrome; safe-area gutters.
 13. Default focus and focus memory per screen; the grid's selection merged
-    into egui's focus.
+    into egui's focus. **Done** (section 5, "What is implemented").
 14. Arrow navigation on Home, detail and Settings; the rail's edge rule.
-15. The player's D-pad model and larger transport.
+    **Done.**
+15. The player's D-pad model and larger transport. **Done**, bar the seek
+    bar's thickness.
 16. Focused-card growth; the pointer hides when idle everywhere.
 17. Game pad (gilrs) and media keys; an on-screen keyboard for Search.
 18. The first-full-screen offer; a "Screen edges" slider.

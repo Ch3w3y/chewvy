@@ -8,6 +8,15 @@ All notable changes to Chewvy are recorded here. The format follows
 
 ### Fixed
 
+- A library's keyboard selection no longer pulls the focus back from a chip
+  or the sidebar, moving it past the last visible row scrolls the grid to it,
+  and Down from the last full row reaches a shorter last row.
+- Home's featured title holds still while one of its buttons has the keyboard
+  focus, so Enter acts on the title that was showing.
+- The season showing on a show's page keeps the keyboard focus when it is
+  chosen, and season chips, episode rows, cast and the links above a title
+  show the focus ring on themselves.
+
 - Windows: a PC without the Vulkan runtime (a virtual machine, a Remote
   Desktop session, an old integrated GPU) no longer fails to start with only
   the Windows loader's "vulkan-1.dll was not found". `libmpv-2.dll` is now
@@ -88,6 +97,27 @@ All notable changes to Chewvy are recorded here. The format follows
   zero-copy `d3d11va` decoding in that window.
 
 ### Added
+
+- The arrow keys (a remote's D-pad) move the keyboard focus on every screen:
+  along a Home shelf and between shelves, each shelf keeping the card it was
+  left on; between a library's chips and its posters; through a detail
+  page's buttons, seasons, episodes and cast; through Settings, menus and
+  dialogs; and Left from a page's first column to the sidebar, Right back to
+  where the page was left. Home, End, Page Up and Page Down move through a
+  shelf, a list or a grid. The focused control is scrolled into view.
+- A page opened from the keyboard starts with the focus on its main action
+  (Resume on Home, Play on a title, the first poster in a library), and Back
+  returns the focus to the control the screen was left on, the poster a
+  title was opened from included.
+- The television layout's focus: one control always holds it, Escape on a
+  top-level screen moves it to the sidebar, and the ring is wider and backed
+  by a dark line so it reads on bright artwork from across a room. In its
+  player the arrows seek and bring up the controls, then move through them;
+  OK plays and pauses; Back closes a menu, then lets go of the controls,
+  then leaves. On the seek bar Left and Right seek, further the longer the
+  key is held.
+- `+` and `-` change the volume in the player; Backspace, a keyboard's or
+  remote's Back key and the mouse's back button leave it as Escape does.
 
 - A Windows CI job (GitHub-hosted) runs clippy and the unit and integration
   tests on Windows itself, so Credential Manager, the log folders, the
