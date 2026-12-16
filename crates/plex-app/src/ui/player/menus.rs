@@ -48,6 +48,21 @@ pub(super) fn popover(ov: &mut Overlay, root: &egui::Ui, p: &mut Player, menu: M
         .anchor(Align2::RIGHT_BOTTOM, vec2(-32.0, -116.0))
         .order(egui::Order::Foreground)
         .show(root.ctx(), |ui| {
+            // An open menu holds the arrows until it closes; it opens on
+            // the row in effect.
+            // Most menus are one list, where Down is simply the next row.
+            // Settings mixes rows of choices with sliders and switches, so
+            // there each arrow goes to whatever lies that way.
+            let group = if menu == Menu::Settings {
+                crate::ui::tenfoot::Group::default()
+            } else {
+                crate::ui::tenfoot::Group::column()
+            };
+            crate::ui::tenfoot::enter(
+                ui.ctx(),
+                ("player-menu", menu),
+                group.trapping().remembering(),
+            );
             glass_frame(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.set_width(if menu == Menu::Settings { 340.0 } else { 300.0 });
@@ -86,6 +101,7 @@ pub(super) fn popover(ov: &mut Overlay, root: &egui::Ui, p: &mut Player, menu: M
                             });
                     });
             });
+            crate::ui::tenfoot::leave(ui.ctx());
         });
 }
 
