@@ -128,7 +128,9 @@ packaging/windows/build-zip.sh --skip-build   # re-assemble and re-verify only
 It cross-builds `chewvy.exe` and `chewvy-cli.exe` for
 `x86_64-pc-windows-gnu` and stages a flat directory: the two executables,
 `libmpv-2.dll` from the development package, any MinGW runtime DLL the import
-tables actually ask for, the icon and the licence texts. Host requirements:
+tables actually ask for, the icon, `README.txt` (requirements, the
+`vulkan-1.dll` note and where settings and logs live, from
+`packaging/windows/README.txt`) and the licence texts. Host requirements:
 the MinGW cross compiler and binutils (`gcc-mingw-w64-x86-64`,
 `binutils-mingw-w64-x86-64`), the Rust target, `zip`, `unzip` and `python3`.
 
@@ -144,14 +146,49 @@ loader eagerly. The loader is installed into `System32` by the graphics
 driver
 ([Khronos](https://khronos.org/blog/vulkan-runtime-and-loader-security-on-windows-os),
 accessed 2026-11-10); a private copy next to the executable could shadow the
-driver's own. So a Windows machine with no Vulkan-capable driver cannot start
-Chewvy at all, and the installer warns when it finds no loader.
+driver's own. So a Windows machine with no Vulkan-capable driver cannot use
+mpv. Who tells the user:
+
+- Chewvy itself, at start: it loads libmpv before opening its window and,
+  when that fails, shows a message naming the missing file (typically
+  `vulkan-1.dll`) and the likely cause, logs it and exits. This is the one
+  report that reaches every user, including those who unpacked the zip or
+  were updated silently. Before libmpv was loaded at run time, Windows'
+  loader refused to start `chewvy.exe` with only its own "was not found"
+  dialog.
+- The installer, when run interactively, warns before it finishes.
+- A silent install (`/S`, which is how the in-app updater runs the installer)
+  never stops on a dialog. It appends a line to
+  `%LOCALAPPDATA%\chewvy\logs\installer.log`, beside the app's own log, that
+  says whether `vulkan-1.dll` was found. Every install, silent or not, writes
+  that line.
+- The zip's `README.txt` states the requirement.
 
 `packaging/windows/smoke.ps1` is the check to run on a real Windows machine
-from the unpacked directory: it confirms `chewvy-cli` runs and reports
-(which proves every DLL resolved), then starts `chewvy.exe` in the
-interactive session through a scheduled task and requires it to still be
-running a few seconds later. It proves start-up, not rendering or playback.
+from the unpacked directory (`-RunAs` names the account logged on at the
+console). Exit codes: 0 passed, 1 a CLI check, 2 start-up, 3 the console or
+log check, 4 the window check failed. It:
+
+1. confirms `chewvy-cli` runs offline and reports (which proves every DLL
+   resolved);
+2. reads `chewvy.exe`'s PE header and requires the GUI subsystem, so no
+   console window can open;
+3. starts `chewvy.exe` in the interactive session through a scheduled task
+   and requires it to still be running a few seconds later, with no
+   `conhost.exe` attached to it;
+4. requires a fresh `chewvy.log` in `%LOCALAPPDATA%\chewvy\logs` of that
+   account (`-LogDir` overrides the location);
+5. minimises the window, restores it, and closes it, and requires the window
+   to come back responsive and the process to exit with code 0 without a
+   crash report. Window handles do not cross sessions, so a second
+   interactive task runs these steps and reports back through a file. The
+   CPU chewvy uses while minimised is printed for comparison, not judged.
+   `-SkipWindowChecks` leaves this out.
+
+Still manual: that the window draws its content and repaints after the
+restore, that nothing flashes up at start, signing in, browsing, playback,
+the HDR window and the in-app update. The script proves start-up, logging
+and the window life cycle, not rendering or playback.
 
 ## Windows installer
 
@@ -168,11 +205,14 @@ The installer:
   no administrator prompt;
 - adds a Start Menu shortcut and an entry in *Installed apps* with an
   uninstaller;
-- warns if no Vulkan loader is present;
+- warns if no Vulkan loader is present when run interactively, and in every
+  mode records what it found in `%LOCALAPPDATA%\chewvy\logs\installer.log`
+  (see above);
 - on uninstall removes exactly the files it installed, the shortcut and its
   registry keys, and keeps `%APPDATA%\chewvy` (settings and sign-ins).
 
-Silent install and uninstall work with `/S`. The installer is unsigned, so
+Silent install and uninstall work with `/S`; a silent install shows no
+dialog at all. The installer is unsigned, so
 Windows SmartScreen shows an "unrecognised app" warning.
 
 The installer has been exercised under Wine only: `/S` installed the seven
@@ -211,6 +251,35 @@ starts without Homebrew present in its load paths, opens a window, and adds
 the image to an existing release. It is started by hand for a tag and does
 nothing unless the repository variable `CHEWVY_MACOS_BUILD` is `true`.
 Playback has never been exercised on macOS.
+
+## Windows tests in CI
+
+`.github/workflows/windows.yml` runs on every push to `main` (and by hand) on
+a GitHub-hosted `windows-latest` runner, because the project has no Windows
+machine of its own. ci.yml's Windows step only type-checks the
+`x86_64-pc-windows-gnu` build; this job executes the Windows-only code:
+Credential Manager, the log and crash folders, the updater's install steps,
+the system theme reader. It uses the runner's MSVC toolchain at the version
+in `rust-toolchain.toml`, so it checks the Windows code paths rather than the
+MinGW-built release binaries. It:
+
+1. fetches the libmpv development package `release.yml` bundles, at the same
+   pin and SHA-256, and copies its `libmpv.dll.a` to `mpv.lib` (the archive
+   already holds COFF short import objects, the format MSVC's `lib.exe`
+   writes);
+2. puts `libmpv-2.dll`, and `vulkan-1.dll` when the runner has none in
+   `System32` (the loader from MSYS2's `mingw-w64-ucrt-x86_64-vulkan-loader`,
+   which pacman verifies), next to the test executables in
+   `target/debug/deps`. That works whether libmpv is import-linked or loaded
+   at run time from the application directory, and nothing is put on `PATH`;
+3. runs clippy over the workspace with `-D warnings`;
+4. runs the unit tests of `plex-core`, `jellyfin-core` and `plex-app`, which
+   decide the run;
+5. runs the same crates' integration tests, reported but not yet deciding the
+   run (`continue-on-error`) until they have been seen passing on Windows.
+
+The job has not run yet at the time of writing: the workflow was written and
+linted (actionlint with shellcheck) on Linux.
 
 ## Releases
 

@@ -46,6 +46,20 @@ All notable changes to Chewvy are recorded here. The format follows
   Software, and the earlier on/off switch carries over. Fewer spare decoder
   frames, a smaller artwork budget and narrower artwork fetches also cut
   graphics memory use.
+- Windows installer: every install, including the silent one the in-app
+  updater runs, notes in `%LOCALAPPDATA%\chewvy\logs\installer.log` whether
+  the Vulkan loader (`vulkan-1.dll`) was found; only an interactive install
+  shows the warning dialog. The zip now carries a `README.txt` with the
+  requirements and where settings and logs are kept.
+
+### Added
+
+- A Windows CI job (GitHub-hosted) runs clippy and the unit and integration
+  tests on Windows itself, so Credential Manager, the log folders, the
+  updater and the theme reader are exercised there, not only type-checked.
+- The manual Windows smoke test (`packaging/windows/smoke.ps1`) also checks
+  that `chewvy.exe` opens no console window, that it writes its log, and that
+  its window survives minimise and restore and closes cleanly.
 
 ## [0.4.0] - 2026-11-15
 
