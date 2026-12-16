@@ -10,6 +10,7 @@ SetCompressor /SOLID lzma
 RequestExecutionLevel user
 
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 
 !define APP "Chewvy"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Chewvy"
@@ -60,13 +61,61 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
 
   ; The bundled mpv imports the Vulkan loader, which only a graphics driver
-  ; installs. Say so now rather than let the first start fail without a reason.
-  IfFileExists "$WINDIR\Sysnative\vulkan-1.dll" vulkan_found
-  IfFileExists "$SYSDIR\vulkan-1.dll" vulkan_found
-  IfSilent vulkan_found
+  ; installs. An interactive install says so now. A silent one (/S, which is
+  ; how the in-app updater runs this) must not stop on a dialog nobody sees,
+  ; so it only records the outcome in installer.log next to the app's own
+  ; logs; Chewvy itself checks that libmpv loads when it starts and names the
+  ; missing file in a message, so the user still learns about it.
+  StrCpy $1 "found"
+  IfFileExists "$WINDIR\Sysnative\vulkan-1.dll" vulkan_checked
+  IfFileExists "$SYSDIR\vulkan-1.dll" vulkan_checked
+  StrCpy $1 "missing"
+  vulkan_checked:
+  Call WriteInstallerLog
+  StrCmp $1 "found" vulkan_done
+  IfSilent vulkan_done
   MessageBox MB_OK|MB_ICONEXCLAMATION "No Vulkan runtime (vulkan-1.dll) was found on this PC. ${APP} needs one to start: install or update your graphics driver."
-  vulkan_found:
+  vulkan_done:
 SectionEnd
+
+; Append one line to %LOCALAPPDATA%\chewvy\logs\installer.log (the folder the
+; app writes chewvy.log to): the time, the version, silent or not, where it
+; installed, and whether vulkan-1.dll was found ($1). Best effort: a log that
+; cannot be written never fails the install.
+Function WriteInstallerLog
+  Push $0
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  StrCpy $8 "interactive"
+  IfSilent 0 +2
+    StrCpy $8 "silent"
+  ${GetTime} "" "L" $2 $3 $4 $5 $6 $7 $0
+  CreateDirectory "$LOCALAPPDATA\chewvy\logs"
+  ClearErrors
+  FileOpen $0 "$LOCALAPPDATA\chewvy\logs\installer.log" a
+  IfErrors log_done
+  FileSeek $0 0 END
+  FileWrite $0 "$4-$3-$2 $6:$7 ${APP} ${VERSION} installer ($8) into $INSTDIR: vulkan-1.dll $1"
+  StrCmp $1 "found" log_line_end
+  FileWrite $0 " - ${APP} needs a graphics driver with Vulkan support: install or update it"
+  log_line_end:
+  FileWrite $0 "$\r$\n"
+  FileClose $0
+  log_done:
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $0
+FunctionEnd
 
 Section "Uninstall"
   ; Only the files this installer put there are removed, so a folder the user

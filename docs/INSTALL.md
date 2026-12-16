@@ -70,7 +70,10 @@ A portable `Chewvy-<version>-windows-x86_64.zip` is also provided. Unpack it
 anywhere and run `chewvy.exe`.
 
 A graphics driver with Vulkan support must be installed, because the bundled
-mpv needs `vulkan-1.dll`. The installer warns when it finds none.
+mpv needs `vulkan-1.dll`. Without one, Chewvy says so in a message when it
+starts. The installer also warns when it finds none; an update installed by
+Chewvy itself runs silently and only notes it in
+`%LOCALAPPDATA%\chewvy\logs\installer.log`.
 
 The uninstaller removes the files it installed and keeps `%APPDATA%\chewvy`,
 which holds your settings and sign-ins.

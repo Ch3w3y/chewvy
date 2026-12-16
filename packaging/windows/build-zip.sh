@@ -2,8 +2,8 @@
 # Cross-build chewvy.exe + chewvy-cli.exe for x86_64-pc-windows-gnu and assemble
 # a distributable zip: the two exes, the runtime libmpv-2.dll from an unpacked
 # libmpv development package, every mingw runtime DLL their PE imports demand,
-# the icon and the licence texts. Nothing is downloaded here. The staging
-# directory it leaves behind is what build-installer.sh packs.
+# the icon, README.txt and the licence texts. Nothing is downloaded here. The
+# staging directory it leaves behind is what build-installer.sh packs.
 set -euo pipefail
 # DLL names are ASCII and Windows compares them case-insensitively; keep the
 # lowercasing below byte-wise regardless of the machine locale.
@@ -307,8 +307,11 @@ exes/DLLs or their dependencies). Looked in:" >&2
     queue_imports "$STAGE/$(basename -- "$src")"
 done
 
-# The icon the shortcuts use, and the licences of everything in the package.
+# The icon the shortcuts use, the notes for someone who unpacked the zip
+# (requirements, notably the driver-provided vulkan-1.dll, and where logs go),
+# and the licences of everything in the package.
 install -m 0644 "$SCRIPT_DIR/chewvy.ico" "$STAGE/"
+install -m 0644 "$SCRIPT_DIR/README.txt" "$STAGE/"
 install -m 0644 "$ROOT/LICENSE" "$STAGE/LICENSE.txt"
 install -m 0644 "$ROOT/THIRD-PARTY-NOTICES.md" "$STAGE/"
 python3 "$ROOT/scripts/gen_third_party_licenses.py" \
