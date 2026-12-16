@@ -1,0 +1,121 @@
+name: windows
+
+# Builds and tests the workspace on Windows itself, so the code behind
+# cfg(windows) - Credential Manager (keystore, tokens), the log and crash
+# directories (diag), the updater's install steps, the system theme reader -
+# runs, not only type-checks. ci.yml's "Windows type-check" compiles that code
+# for x86_64-pc-windows-gnu but cannot execute it.
+#
+# This is a GitHub-hosted runner, like macos.yml: the project has no Windows
+# machine of its own. It uses the runner's default MSVC host toolchain; the
+# release packages are still cross-built with MinGW by release.yml, so this
+# job checks the Windows code paths, not the shipped binaries.
+#
+# Same triggers as ci.yml, and deliberately no pull_request trigger (see there).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The libmpv development package release.yml bundles, at the same pin.
+  MPV_DEV_URL: https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261110/mpv-dev-x86_64-20261110-git-a61f6c3abd.7z
+  MPV_DEV_SHA256: f07b97a72f2394a7798d6e1d36d952bbfd63577e25cef051f716751ea5dc9688
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Windows tests (clippy, unit and integration tests)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        # rust-toolchain.toml names the version and the clippy component.
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version --verbose
+      - name: Fetch crates
+        run: cargo fetch --locked
+
+      - name: Fetch the pinned libmpv development package
+        # The package ships include/mpv/*.h, libmpv-2.dll and libmpv.dll.a.
+        # The build script reads the API version from the headers and links
+        # -lmpv, which MSVC resolves as mpv.lib. libmpv.dll.a is already an
+        # archive of COFF short import objects (the format lib.exe writes;
+        # measured on this pin with llvm-objdump, and lld-link links against
+        # it), so a copy under the MSVC name is the import library.
+        #
+        # Once libmpv is loaded at run time instead of import-linked, the
+        # build no longer needs mpv.lib, and this step still provides the
+        # headers and the DLL.
+        run: |
+          tmp=$(cygpath -m "$RUNNER_TEMP")
+          curl -fL "$MPV_DEV_URL" -o "$tmp/mpv-dev.7z"
+          printf '%s  %s\n' "$MPV_DEV_SHA256" "$tmp/mpv-dev.7z" | sha256sum -c -
+          7z x -y "-o$tmp/mpv" "$tmp/mpv-dev.7z" >/dev/null
+          cp "$tmp/mpv/libmpv.dll.a" "$tmp/mpv/mpv.lib"
+          echo "MPV_DIR=$tmp/mpv" >> "$GITHUB_ENV"
+
+      - name: Put libmpv next to the test binaries
+        # Test executables live in target/debug/deps. Windows looks for a
+        # program's DLLs in the program's own directory first, and a run-time
+        # libmpv loader restricted to the application directory and System32
+        # looks nowhere else, so the DLLs go there rather than on PATH: the
+        # same placement works for an import-linked and a run-time-loaded
+        # libmpv.
+        run: |
+          mkdir -p target/debug/deps
+          cp "$MPV_DIR/libmpv-2.dll" target/debug/deps/
+      - name: Provide a Vulkan loader if the runner has none
+        # libmpv-2.dll imports vulkan-1.dll, which a graphics driver installs
+        # and a hosted runner may lack. Only the loader is needed for the
+        # import to resolve (no test draws with Vulkan), so when System32 has
+        # none the one MSYS2 packages goes next to the test binaries; pacman
+        # checks the package signature. MSYS2's own bash runs pacman: started
+        # from Git Bash its runtime would clash with Git's.
+        shell: pwsh
+        run: |
+          $deps = 'target\debug\deps'
+          if (Test-Path -LiteralPath "$env:SystemRoot\System32\vulkan-1.dll") {
+            Write-Output "vulkan-1.dll: the runner's own, in System32"
+            exit 0
+          }
+          $bash = 'C:\msys64\usr\bin\bash.exe'
+          if (-not (Test-Path -LiteralPath $bash)) {
+            throw "no vulkan-1.dll in System32 and no MSYS2 at C:\msys64 to provide one"
+          }
+          & $bash -lc 'pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-vulkan-loader'
+          if ($LASTEXITCODE -ne 0) { throw "pacman exited $LASTEXITCODE" }
+          $loader = Get-ChildItem -LiteralPath 'C:\msys64\ucrt64\bin' -Filter '*vulkan-1.dll' |
+            Select-Object -First 1
+          if (-not $loader) { throw 'the MSYS2 package installed no vulkan-1.dll' }
+          Copy-Item -LiteralPath $loader.FullName -Destination "$deps\vulkan-1.dll"
+          Write-Output "vulkan-1.dll: $($loader.FullName), next to the test binaries only"
+
+      - name: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Unit tests (plex-core, jellyfin-core, plex-app)
+        # The Windows-only modules are tested in the library and binary
+        # targets; this is the step that has to stay green.
+        run: |
+          cargo test --locked -p plex-core -p jellyfin-core --lib
+          cargo test --locked -p plex-app --bins
+      - name: Integration tests (plex-core, jellyfin-core, plex-app)
+        # Reported without deciding the run until they have been seen green on
+        # Windows: some were written on Linux and may assume its paths. Remove
+        # continue-on-error once a run passes.
+        continue-on-error: true
+        run: cargo test --locked -p plex-core -p jellyfin-core -p plex-app --test '*' --no-fail-fast

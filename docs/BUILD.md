@@ -55,7 +55,18 @@ cargo build --release --locked -p plex-app
 
 The build script reads the API version from `$MPV_DIR\include\mpv\client.h`
 and links `-lmpv`, which resolves `libmpv.dll.a` with MinGW and `mpv.lib` with
-MSVC. `libmpv-2.dll` must be next to `chewvy.exe` or on `PATH` at run time.
+MSVC. The shinchiro package ships no `mpv.lib`, but its `libmpv.dll.a` is
+already in the MSVC import-library format, so for an MSVC build copy it:
+
+```powershell
+Copy-Item mpv\libmpv.dll.a mpv\mpv.lib
+```
+
+`libmpv-2.dll` must be next to `chewvy.exe` at run time (and next to the test
+executables in `target\debug\deps` for `cargo test`), together with
+`vulkan-1.dll` in `System32`, which a graphics driver installs.
+`.github/workflows/windows.yml` does exactly this on a GitHub-hosted runner;
+see `docs/PACKAGING.md`, "Windows tests in CI".
 The release packages are cross-built from Linux instead; see
 `docs/PACKAGING.md`.
 
