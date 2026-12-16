@@ -60,7 +60,8 @@ pub fn slot(ui: &mut Ui, label: &str) -> Slot {
     let text = ui
         .painter()
         .layout_no_wrap(label.to_owned(), theme::body(), Color32::PLACEHOLDER);
-    let size = Vec2::new(text.size().x + 2.0 * PAD_X, HEIGHT);
+    let height = crate::ui::tenfoot::target(ui.ctx(), HEIGHT);
+    let size = Vec2::new(text.size().x + 2.0 * PAD_X, height);
     let response = ui
         .allocate_response(size, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -129,9 +130,17 @@ pub fn menu(chip: &Slot, contents: impl FnOnce(&mut Ui)) -> bool {
         .frame(egui::Frame::NONE)
         .show(|ui| {
             let slot = glass::reserve(ui.painter());
+            // An open menu holds the arrows: Up and Down move through its
+            // rows and nothing behind it is reachable until it closes.
+            crate::ui::tenfoot::enter(
+                ui.ctx(),
+                ("menu", chip.response.id),
+                crate::ui::tenfoot::Group::column().trapping().remembering(),
+            );
             let menu = egui::Frame::NONE
                 .inner_margin(egui::Margin::same(4))
                 .show(ui, contents);
+            crate::ui::tenfoot::leave(ui.ctx());
             glass::fill(
                 ui.painter(),
                 slot,
@@ -147,7 +156,8 @@ pub fn menu(chip: &Slot, contents: impl FnOnce(&mut Ui)) -> bool {
 /// whether it was clicked.
 pub fn menu_row(ui: &mut Ui, label: &str, checked: bool) -> bool {
     let width = ui.available_width().max(MENU_WIDTH + CHECK_COLUMN);
-    controls::option_row_sized(ui, label, checked, Vec2::new(width, HEIGHT)).clicked()
+    let height = crate::ui::tenfoot::target(ui.ctx(), HEIGHT);
+    controls::option_row_sized(ui, label, checked, Vec2::new(width, height)).clicked()
 }
 
 /// The tick that marks the row of a chip's menu that is in effect.

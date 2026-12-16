@@ -48,7 +48,8 @@ const TRACK_WASH: u8 = 46;
 /// elided to the row (the full label then shows on hover). The row is
 /// `ui`'s full width.
 pub fn option_row(ui: &mut egui::Ui, label: &str, selected: bool) -> Response {
-    option_row_sized(ui, label, selected, vec2(ui.available_width(), ROW))
+    let height = crate::ui::tenfoot::target(ui.ctx(), ROW);
+    option_row_sized(ui, label, selected, vec2(ui.available_width(), height))
 }
 
 /// [`option_row`] in a box of `size`.
@@ -94,6 +95,10 @@ pub fn option_row_sized(ui: &mut egui::Ui, label: &str, selected: bool, size: Ve
         ink,
     );
     super::ring_when_focused(painter, &response, rect, f32::from(theme::CARD_RADIUS_U8));
+    // A menu opens on the row in effect.
+    if selected {
+        crate::ui::tenfoot::prefer(&response);
+    }
     if elided {
         response.on_hover_text(label)
     } else {
@@ -104,7 +109,8 @@ pub fn option_row_sized(ui: &mut egui::Ui, label: &str, selected: bool, size: Ve
 /// A row of `labels` as one control, the `selected` one lit; answers the
 /// segment clicked. The segments share the row's width equally.
 pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: Option<usize>) -> Option<usize> {
-    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), SEGMENT), Sense::hover());
+    let height = crate::ui::tenfoot::target(ui.ctx(), SEGMENT);
+    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let palette = theme::palette();
     let [track, hover, chosen] = SEGMENTS;
     let radius = f32::from(theme::PILL_RADIUS_U8);
@@ -115,7 +121,7 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: Option<usize>) ->
     for (index, label) in labels.iter().enumerate() {
         let cell = Rect::from_min_size(
             pos2(rect.min.x + width * index as f32, rect.min.y),
-            vec2(width, SEGMENT),
+            vec2(width, height),
         );
         let response = ui
             .interact(cell, row.id.with(index), Sense::click())
@@ -174,7 +180,7 @@ pub fn switch_row(ui: &mut egui::Ui, label: &str, note: Option<&str>, on: bool) 
     } else {
         SWITCH_ROW[0]
     };
-    let height = floor.max(text_height + 16.0);
+    let height = crate::ui::tenfoot::target(ui.ctx(), floor.max(text_height + 16.0));
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let look = Look::of(&response);
@@ -332,6 +338,8 @@ pub fn slider(
         Stroke::new(theme::HAIRLINE, palette.scrim(90)),
     );
     super::round_ring_when_focused(painter, &response, pos2(x, cy), knob);
+    // Left and Right move the knob, so they are not the focus's to take.
+    crate::ui::tenfoot::claim(&response, crate::ui::tenfoot::Claim::Horizontal);
     painter.text(
         pos2(rect.max.x, cy),
         egui::Align2::RIGHT_CENTER,

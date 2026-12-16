@@ -18,6 +18,10 @@ use super::theme;
 pub const CARD_RADIUS: CornerRadius = theme::CARD_RADIUS;
 /// Thickness of the accent ring a hovered or keyboard-focused card gets.
 pub const RING_STROKE: f32 = 2.0;
+/// The same ring in a ten-foot layout, on the card the remote has selected.
+pub const FAR_RING_STROKE: f32 = 4.0;
+/// The dark line that backs a ten-foot ring, so it reads on bright artwork.
+const FAR_RING_BACKING: f32 = 2.0;
 /// Radius of a pager arrow's round background: a 40px plate.
 pub const ARROW_RADIUS: f32 = 20.0;
 /// A pager arrow's plate sits this far inside the row or hero it pages, so it
@@ -43,16 +47,34 @@ pub fn ring(ui: &Ui, rect: Rect, response: &Response, radius: CornerRadius) {
 /// the rows a scroll area has in view are laid out, so a selection scrolled out
 /// of view holds no egui focus to read.
 pub fn focus_ring(ui: &Ui, rect: Rect, response: &Response, radius: CornerRadius, selected: bool) {
-    if !selected && !response.hovered() && !response.has_focus() {
+    super::tenfoot::register(response, rect, ui.clip_rect());
+    // A remote has no pointer: while the keys drive a ten-foot layout, a
+    // pointer left lying over a card does not ring it as a second focus.
+    let pointed = response.hovered()
+        && !(super::tenfoot::active(ui.ctx()) && super::tenfoot::by_keyboard(ui.ctx()));
+    if !selected && !pointed && !response.has_focus() {
         return;
     }
     if response.has_focus() {
         super::controls::ringed(ui.ctx());
     }
+    // Across a room the ring a remote moves has to be found on a bright
+    // poster: wider, and backed by a dark line. A card the pointer is merely
+    // over keeps the desk ring, so the two are not confused.
+    let far = super::tenfoot::active(ui.ctx()) && (selected || response.has_focus());
+    let width = if far { FAR_RING_STROKE } else { RING_STROKE };
+    if far {
+        ui.painter().rect_stroke(
+            rect.expand(width),
+            radius + width as u8,
+            Stroke::new(FAR_RING_BACKING, theme::palette().scrim(170)),
+            StrokeKind::Outside,
+        );
+    }
     ui.painter().rect_stroke(
         rect,
         radius,
-        Stroke::new(RING_STROKE, theme::palette().accent),
+        Stroke::new(width, theme::palette().accent),
         StrokeKind::Outside,
     );
 }

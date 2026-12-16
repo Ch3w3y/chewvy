@@ -175,9 +175,7 @@ impl<'a> Field<'a> {
                 ink,
             );
         }
-        if focused {
-            super::focus_ring(&painter, well, radius);
-        }
+        super::ring_when_focused(&painter, &response, well, radius);
         if let (Some(shown), Some((rect, galley))) = (reveal, toggle) {
             let flip = ui
                 .interact(rect, id.with("reveal"), Sense::click())
