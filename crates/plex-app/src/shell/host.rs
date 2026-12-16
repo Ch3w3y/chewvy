@@ -80,6 +80,10 @@
 
 #![allow(unsafe_code)]
 
+// The ANGLE decisions are plain functions, tested on every platform; only the
+// Windows build creates a context with them.
+#[cfg(any(windows, test))]
+mod angle;
 mod pacing;
 
 use std::error::Error;
@@ -193,11 +197,10 @@ impl GlutinWindowContext {
         title: &str,
         swap_interval: glutin::surface::SwapInterval,
         player_frame: Option<[u32; 2]>,
+        gl_api: WindowGl,
     ) -> Result<Self, Box<dyn Error>> {
-        use glutin::context::NotCurrentGlContext as _;
         use glutin::display::GetGlDisplay as _;
         use glutin::display::GlDisplay as _;
-        use glutin::prelude::GlSurface as _;
 
         // The label mode keeps the upstream example's resizable 800x600 logical
         // window. The video mode asks for a fixed physical window of exactly the
@@ -244,31 +247,35 @@ impl GlutinWindowContext {
         // back to vulkan-copy), so Linux asks for EGL first and keeps GLX as
         // the fallback. Windows keeps glutin's WGL-first default; macOS (CGL)
         // ignores the preference and picks its own API.
-        #[cfg(target_os = "linux")]
-        let api_preference = glutin_winit::ApiPreference::PreferEgl;
-        #[cfg(not(target_os = "linux"))]
-        let api_preference = glutin_winit::ApiPreference::FallbackEgl;
+        //
+        // The experimental ANGLE context ([`WindowGl::Angle`]) asks for EGL
+        // first; glutin itself falls back to WGL when ANGLE's display cannot
+        // be created (`glutin-0.32.3/src/display.rs:239-245`).
+        let api_preference = match gl_api {
+            WindowGl::Native => native_api_preference(),
+            #[cfg(windows)]
+            WindowGl::Angle => glutin_winit::ApiPreference::PreferEgl,
+        };
         // D13: the config picker cannot report "no config" - glutin types it as
         // `FnOnce(..) -> Config`, so an empty iterator leaves `expect` as the
         // only way out. Catching it here turns "this display has no usable
         // OpenGL configuration" into a reported error instead of an abort.
-        let (mut window, gl_config) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                glutin_winit::DisplayBuilder::new()
-                    .with_preference(api_preference)
-                    .with_window_attributes(Some(winit_window_builder.clone()))
-                    .build(event_loop, config_template_builder, |config_iterator| {
-                        // See the catch above: the picker has no Result to return.
-                        #[allow(clippy::expect_used)]
-                        crate::gl::pick::pick_config(config_iterator).expect(
-                            "failed to find a matching configuration for creating glutin config",
-                        )
-                    })
-            }))
-            .map_err(|_| {
-                "failed to find a matching configuration for creating glutin config".to_owned()
-            })?
-            .map_err(|e| format!("failed to build the glutin display: {e}"))?;
+        let (window, gl_config) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            glutin_winit::DisplayBuilder::new()
+                .with_preference(api_preference)
+                .with_window_attributes(Some(winit_window_builder.clone()))
+                .build(event_loop, config_template_builder, |config_iterator| {
+                    // See the catch above: the picker has no Result to return.
+                    #[allow(clippy::expect_used)]
+                    crate::gl::pick::pick_config(config_iterator).expect(
+                        "failed to find a matching configuration for creating glutin config",
+                    )
+                })
+        }))
+        .map_err(|_| {
+            "failed to find a matching configuration for creating glutin config".to_owned()
+        })?
+        .map_err(|e| format!("failed to build the glutin display: {e}"))?;
         let gl_display = gl_config.display();
         log::debug!("found gl_config: {gl_config:?}");
 
@@ -300,6 +307,44 @@ impl GlutinWindowContext {
         let fallback_context_attributes = glutin::context::ContextAttributesBuilder::new()
             .with_context_api(glutin::context::ContextApi::Gles(None))
             .build(raw_window_handle);
+        // ANGLE speaks OpenGL ES only, so its EGL display is asked for ES 3.0
+        // (what mpv's `d3d11-egl` interop wants, `hwdec_d3d11egl.c:140-143`)
+        // instead of desktop GL; robustness first, as below.
+        #[cfg(windows)]
+        if gl_api == WindowGl::Angle {
+            if let glutin::display::Display::Egl(egl) = &gl_display {
+                log_angle_display(egl);
+                let gles3 = |robustness| {
+                    glutin::context::ContextAttributesBuilder::new()
+                        .with_robustness(robustness)
+                        .with_context_api(glutin::context::ContextApi::Gles(Some(
+                            glutin::context::Version::new(3, 0),
+                        )))
+                        .build(raw_window_handle)
+                };
+                // SAFETY: `gl_config` belongs to `gl_display`, and the raw
+                // window handle is the window `DisplayBuilder` just created,
+                // which the returned context never outlives (field order).
+                let not_current = unsafe {
+                    gl_display
+                        .create_context(&gl_config, &gles3(robust))
+                        .or_else(|_| gl_display.create_context(&gl_config, &gles3(not_robust)))
+                        .map_err(|e| format!("ANGLE: no OpenGL ES 3.0 context: {e}"))?
+                };
+                return Self::finish(
+                    event_loop,
+                    winit_window_builder,
+                    window,
+                    gl_config,
+                    gl_display,
+                    not_current,
+                    swap_interval,
+                );
+            }
+            log::warn!(
+                "window host: ANGLE's EGL display could not be created; glutin fell back to WGL"
+            );
+        }
         let not_current_gl_context = unsafe {
             gl_display
                 .create_context(&gl_config, &desktop_attributes(robust, raw_window_handle))
@@ -321,6 +366,32 @@ impl GlutinWindowContext {
                 })
                 .map_err(|e| format!("failed to create context even with fallback attributes: {e}"))?
         };
+        Self::finish(
+            event_loop,
+            winit_window_builder,
+            window,
+            gl_config,
+            gl_display,
+            not_current_gl_context,
+            swap_interval,
+        )
+    }
+
+    /// The common end of [`Self::new`]: the window (if the backend did not
+    /// already make one), its surface, the context made current on it and the
+    /// swap interval.
+    fn finish(
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        winit_window_builder: winit::window::WindowAttributes,
+        mut window: Option<winit::window::Window>,
+        gl_config: glutin::config::Config,
+        gl_display: glutin::display::Display,
+        not_current_gl_context: glutin::context::NotCurrentContext,
+        swap_interval: glutin::surface::SwapInterval,
+    ) -> Result<Self, Box<dyn Error>> {
+        use glutin::context::NotCurrentGlContext as _;
+        use glutin::display::GlDisplay as _;
+        use glutin::prelude::GlSurface as _;
 
         // This is where the window is created if the backend did not create it
         // while searching for a suitable gl_config.
@@ -328,7 +399,7 @@ impl GlutinWindowContext {
             Some(w) => w,
             None => {
                 log::debug!("window doesn't exist yet: creating one with finalize_window");
-                glutin_winit::finalize_window(event_loop, winit_window_builder.clone(), &gl_config)?
+                glutin_winit::finalize_window(event_loop, winit_window_builder, &gl_config)?
             }
         };
         let (width, height): (u32, u32) = window.inner_size().into();
@@ -455,6 +526,85 @@ impl GlutinWindowContext {
     fn get_proc_address(&self, addr: &std::ffi::CStr) -> *const std::ffi::c_void {
         use glutin::display::GlDisplay as _;
         self.gl_display.get_proc_address(addr)
+    }
+}
+
+/// The GL API a window context is created through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowGl {
+    /// The platform's own: EGL first on Linux, WGL on Windows, CGL on macOS.
+    Native,
+    /// ANGLE's EGL over Direct3D 11 - Windows only, opt-in through
+    /// `CHEWVY_GL=angle`, and only with ANGLE's DLLs next to the exe
+    /// ([`angle`]).
+    #[cfg(windows)]
+    Angle,
+}
+
+/// The platform default [`glutin_winit::ApiPreference`].
+fn native_api_preference() -> glutin_winit::ApiPreference {
+    #[cfg(target_os = "linux")]
+    {
+        glutin_winit::ApiPreference::PreferEgl
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        glutin_winit::ApiPreference::FallbackEgl
+    }
+}
+
+/// The window GL API to try first: the native one everywhere but on Windows
+/// with `CHEWVY_GL=angle` and ANGLE's DLLs in the app directory. Anything
+/// that rules ANGLE out is logged once, here.
+#[cfg(windows)]
+fn window_gl_request() -> WindowGl {
+    let value = std::env::var(angle::ENV).ok();
+    let (request, note) = angle::parse(value.as_deref());
+    if let Some(note) = note {
+        log::warn!("window host: {note}");
+    }
+    let exe = std::env::current_exe().ok();
+    let dir = exe.as_deref().and_then(std::path::Path::parent);
+    match angle::plan(request, dir, std::path::Path::is_file) {
+        angle::Plan::Native => WindowGl::Native,
+        angle::Plan::Angle => {
+            log::info!(
+                "window host: {}=angle - trying ANGLE's EGL first (experimental)",
+                angle::ENV
+            );
+            WindowGl::Angle
+        }
+        angle::Plan::NativeBecause(why) => {
+            log::warn!("window host: {why}");
+            WindowGl::Native
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn window_gl_request() -> WindowGl {
+    WindowGl::Native
+}
+
+/// Log what ANGLE's display offers mpv: whether `d3d11va` can be handed to
+/// the picture without a copy, or will fall back to `d3d11va-copy`.
+#[cfg(windows)]
+fn log_angle_display(egl: &glutin::api::egl::display::Display) {
+    use glutin::display::GetDisplayExtensions as _;
+    use glutin::display::GlDisplay as _;
+    let extensions = egl.extensions();
+    let missing = angle::missing_interop(|name| extensions.contains(name));
+    if missing.is_empty() {
+        log::info!(
+            "window host: ANGLE display ready ({}); mpv can use d3d11va without copying",
+            egl.version_string()
+        );
+    } else {
+        log::warn!(
+            "window host: ANGLE display ({}) lacks {}; mpv will decode with d3d11va-copy",
+            egl.version_string(),
+            missing.join(", ")
+        );
     }
 }
 
@@ -1446,12 +1596,31 @@ fn create_display(
     smoke_frames: Option<u32>,
     player_frame: Option<[u32; 2]>,
 ) -> Result<(GlutinWindowContext, glow::Context), Box<dyn Error>> {
-    let glutin_window_context = GlutinWindowContext::new(
+    let gl_api = window_gl_request();
+    let created = GlutinWindowContext::new(
         event_loop,
         title,
         swap_interval_policy(smoke_frames),
         player_frame,
-    )?;
+        gl_api,
+    );
+    // ANGLE is experimental: whatever stops it, the native context is the
+    // answer, in a fresh window (the failed attempt's window is dropped).
+    #[cfg(windows)]
+    let created = match created {
+        Err(err) if gl_api == WindowGl::Angle => {
+            log::warn!("window host: ANGLE failed ({err}); using the native OpenGL context");
+            GlutinWindowContext::new(
+                event_loop,
+                title,
+                swap_interval_policy(smoke_frames),
+                player_frame,
+                WindowGl::Native,
+            )
+        }
+        other => other,
+    };
+    let glutin_window_context = created?;
     // `glow` panics here when the driver gives it nothing to work with: it reads
     // `GL_VERSION` from the context made current by `GlutinWindowContext::new`
     // and panics if the answer is null, then parses that answer with `unwrap`.
