@@ -4,6 +4,10 @@
 //! UI thread. The handles are kept rather than detached: a new item waits
 //! (briefly) for the old core to be gone before opening its own, and app exit
 //! waits so the process does not end in the middle of libmpv's shutdown.
+//!
+//! The new item's wait never blocks the UI thread: it sits in a [`StartQueue`]
+//! that the frame loop polls, and opens on the first frame that finds the old
+//! cores gone or the wait's budget spent.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
@@ -86,6 +90,64 @@ impl Teardowns {
         self.pending.retain_mut(|t| !t.wait_until(deadline));
         self.pending.len()
     }
+
+    /// How many are still running, without waiting; finished ones are joined
+    /// and forgotten.
+    pub(super) fn poll(&mut self) -> usize {
+        self.wait(Duration::ZERO)
+    }
+}
+
+/// One start held back while an earlier core is still being destroyed.
+///
+/// Two cores at once double the decoder, audio-device and VRAM load and can
+/// fight over the audio device, so a new item waits for the old core - but
+/// only up to a budget, and never on the UI thread: the frame loop asks
+/// [`StartQueue::take_ready`] each frame and the window keeps drawing its
+/// loading screen meanwhile.
+pub(super) struct StartQueue<T> {
+    held: Option<(T, Instant)>,
+}
+
+impl<T> StartQueue<T> {
+    /// Nothing held.
+    pub(super) const fn new() -> Self {
+        Self { held: None }
+    }
+
+    /// Hold `item`, queued at `now`. Only the newest start is wanted: one held
+    /// already is handed back, never opened.
+    pub(super) fn hold(&mut self, item: T, now: Instant) -> Option<T> {
+        self.held.replace((item, now)).map(|(old, _)| old)
+    }
+
+    /// Drop what is held (the user stopped before it opened).
+    pub(super) fn clear(&mut self) -> Option<T> {
+        self.held.take().map(|(item, _)| item)
+    }
+
+    /// The held item, if any.
+    pub(super) fn peek(&self) -> Option<&T> {
+        self.held.as_ref().map(|(item, _)| item)
+    }
+
+    /// The held item once it may open: no earlier core is still `pending`, or
+    /// it has waited `budget` since it was queued (a core stuck on a dead
+    /// stream is then left to finish on its own). The flag says whether the
+    /// budget ran out with cores still pending, which is worth a log line.
+    pub(super) fn take_ready(
+        &mut self,
+        pending: usize,
+        now: Instant,
+        budget: Duration,
+    ) -> Option<(T, bool)> {
+        let (_, since) = self.held.as_ref()?;
+        let waited_out = now.saturating_duration_since(*since) >= budget;
+        if pending > 0 && !waited_out {
+            return None;
+        }
+        self.held.take().map(|(item, _)| (item, pending > 0))
+    }
 }
 
 #[cfg(test)]
@@ -124,6 +186,79 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         release.wait();
         assert_eq!(all.wait(Duration::from_secs(5)), 0);
+    }
+
+    #[test]
+    fn polling_never_waits_and_forgets_finished_teardowns() {
+        let release = Arc::new(Barrier::new(2));
+        let held = Arc::clone(&release);
+        let mut all = Teardowns::default();
+        all.push(Teardown::spawn(move || {
+            held.wait();
+        }));
+        let started = Instant::now();
+        assert_eq!(all.poll(), 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        release.wait();
+        assert_eq!(all.wait(Duration::from_secs(5)), 0);
+        assert_eq!(all.poll(), 0);
+    }
+
+    const BUDGET: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn a_start_with_no_core_pending_opens_at_once() {
+        let now = Instant::now();
+        let mut queue = StartQueue::new();
+        assert!(queue.hold(1, now).is_none());
+        assert_eq!(queue.take_ready(0, now, BUDGET), Some((1, false)));
+        assert!(queue.peek().is_none(), "taken once");
+        assert_eq!(queue.take_ready(0, now, BUDGET), None);
+    }
+
+    #[test]
+    fn a_start_waits_for_the_old_core_then_opens_when_it_is_gone() {
+        let now = Instant::now();
+        let mut queue = StartQueue::new();
+        queue.hold(1, now);
+        let later = now + Duration::from_millis(300);
+        assert_eq!(queue.take_ready(1, later, BUDGET), None);
+        assert_eq!(queue.peek(), Some(&1), "still held for the next frame");
+        assert_eq!(queue.take_ready(0, later, BUDGET), Some((1, false)));
+    }
+
+    #[test]
+    fn a_stuck_core_holds_the_start_back_only_for_the_budget() {
+        let now = Instant::now();
+        let mut queue = StartQueue::new();
+        queue.hold(1, now);
+        let almost = now + BUDGET - Duration::from_millis(1);
+        assert_eq!(queue.take_ready(1, almost, BUDGET), None);
+        assert_eq!(queue.take_ready(1, now + BUDGET, BUDGET), Some((1, true)));
+    }
+
+    #[test]
+    fn only_the_newest_start_is_kept_and_its_wait_starts_again() {
+        let now = Instant::now();
+        let mut queue = StartQueue::new();
+        queue.hold(1, now);
+        let later = now + Duration::from_millis(1500);
+        assert_eq!(
+            queue.hold(2, later),
+            Some(1),
+            "the older start is handed back"
+        );
+        assert_eq!(queue.take_ready(1, now + BUDGET, BUDGET), None);
+        assert_eq!(queue.take_ready(1, later + BUDGET, BUDGET), Some((2, true)));
+    }
+
+    #[test]
+    fn a_cleared_start_never_opens() {
+        let now = Instant::now();
+        let mut queue = StartQueue::new();
+        queue.hold(1, now);
+        assert_eq!(queue.clear(), Some(1));
+        assert_eq!(queue.take_ready(0, now + BUDGET, BUDGET), None);
     }
 
     #[test]

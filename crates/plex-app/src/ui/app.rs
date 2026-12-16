@@ -139,6 +139,12 @@ pub struct Ui {
     progress_at: Option<Instant>,
     /// A resolved item waiting for the next frame to start it.
     pending_play: Option<Box<PlayRequest>>,
+    /// The item in the player (or queued for it): what the window's close
+    /// still reports for it once the player has been stopped.
+    closing: Option<playback::Closing>,
+    /// The worker restarted after a panic and is re-sending its start-up
+    /// answers; [`resume::admit`] keeps them from moving the user.
+    resuming: bool,
     /// The next episode is being resolved: the window stays on the black
     /// player screen instead of flashing the browser in between.
     handoff: Option<String>,
@@ -200,6 +206,8 @@ impl Ui {
             query: String::new(),
             overlay: None,
             pending_play: None,
+            closing: None,
+            resuming: false,
             handoff: None,
             progress_at: None,
             hdr: hdr::HdrState::default(),
@@ -277,6 +285,33 @@ impl Ui {
 
     fn apply(&mut self, ev: Ev) {
         match ev {
+            Ev::WorkerRestarted => {
+                self.resuming = true;
+                return;
+            }
+            Ev::WorkerReady => {
+                if std::mem::take(&mut self.resuming) {
+                    log::info!("ui: the background worker is answering again");
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.resuming {
+            match resume::admit(&ev, &self.screen) {
+                resume::Admit::Apply => {}
+                resume::Admit::Drop => return,
+                resume::Admit::Quiet => {
+                    if let Ev::Sections { server, sections } = ev {
+                        self.refresh_sections(server, sections);
+                    }
+                    return;
+                }
+            }
+        }
+        match ev {
+            // Handled above.
+            Ev::WorkerRestarted | Ev::WorkerReady => {}
             Ev::Status(s) => {
                 self.status = s;
                 self.error = None;
@@ -378,6 +413,16 @@ impl Ui {
                 self.open_without_plex();
             }
         }
+    }
+
+    /// A restarted worker's libraries for the server already in view: the rail
+    /// takes them in, and the page the user is on stays.
+    fn refresh_sections(&mut self, server: String, sections: Vec<(String, String)>) {
+        if server != self.server {
+            self.server = server;
+            self.backgrounds.servers_changed();
+        }
+        self.sections = sections;
     }
 
     /// Open one poster: its detail page, which is where Play / Resume starts
@@ -494,6 +539,7 @@ impl Ui {
         if let Some(request) = self.pending_play.take() {
             self.begin_playback(*request, root.ctx());
         }
+        self.open_queued_playback();
         self.update_at_start();
         self.together_frame(root.ctx());
         // Over every screen, playback included: the player itself keeps
@@ -505,7 +551,10 @@ impl Ui {
             self.draw_playback(root);
             return;
         }
-        if let Some(label) = &self.handoff {
+        // A start queued behind the previous item's core keeps the black
+        // screen up even when an error cleared the hand-off line meanwhile.
+        let waiting = player::queued(|_| ()).is_some().then_some("Loading…");
+        if let Some(label) = self.handoff.as_deref().or(waiting) {
             playback::handoff_screen(root, label);
             return;
         }
@@ -755,6 +804,8 @@ mod browse;
 mod hdr;
 #[path = "app/playback.rs"]
 mod playback;
+#[path = "app/resume.rs"]
+mod resume;
 #[path = "app/sign_in.rs"]
 mod sign_in;
 

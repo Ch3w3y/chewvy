@@ -47,7 +47,7 @@ use crate::gl::GlutinResolver;
 use crate::together::follow::Request;
 use hdr::Output;
 use state::Props;
-use teardown::Teardowns;
+use teardown::{StartQueue, Teardowns};
 
 /// Everything the UI needs to open one item.
 pub struct PlayRequest {
@@ -168,6 +168,8 @@ thread_local! {
     static ACTIVE: RefCell<Option<Player>> = const { RefCell::new(None) };
     /// Cores of stopped items still being destroyed off this thread.
     static TEARDOWNS: RefCell<Teardowns> = const { RefCell::new(Teardowns::new()) };
+    /// The next item, while an earlier core is still being destroyed.
+    static QUEUED: RefCell<StartQueue<QueuedStart>> = const { RefCell::new(StartQueue::new()) };
 }
 
 /// Reply token for requests whose outcome only matters for the log.
@@ -176,11 +178,15 @@ const TOKEN_ANY: u64 = 0;
 /// Reply token for the item's `loadfile`: its failure ends the item.
 const TOKEN_LOADFILE: u64 = 1;
 
-/// How long a new item waits for the previous item's core to finish shutting
-/// down. Two cores at once double the decoder, audio-device and VRAM load and
-/// can fight over the audio device; a core stuck on a dead stream for longer
-/// than this is left to finish on its own.
+/// How long a new item is held back for the previous item's core to finish
+/// shutting down, checked on later frames (the UI thread never waits for it).
+/// Two cores at once double the decoder, audio-device and VRAM load and can
+/// fight over the audio device; a core stuck on a dead stream for longer than
+/// this is left to finish on its own.
 const TEARDOWN_WAIT: Duration = Duration::from_secs(2);
+
+/// How often a queued start looks again for the previous core to be gone.
+const TEARDOWN_POLL: Duration = Duration::from_millis(50);
 
 /// How often the slower-changing properties (tracks, video info) are re-read.
 const SLOW_POLL: Duration = Duration::from_millis(500);
@@ -194,9 +200,34 @@ const UNDECODED_POLLS: u8 = 2;
 /// per segment, without ever reporting an error.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What [`start`] did with the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Opening {
+    /// The item's core is open and [`is_active`] is true.
+    Opened,
+    /// An earlier item's core is still shutting down: the item opens on a
+    /// later frame, when [`open_queued`] reports it. The window shows its
+    /// loading screen meanwhile.
+    Queued,
+}
+
+/// A start held in [`QUEUED`] until the previous core is gone.
+struct QueuedStart {
+    request: PlayRequest,
+    video: options::Video,
+    output: Output,
+    repaint: egui::Context,
+}
+
 /// Start playing `request`, replacing whatever was playing; `video` is the
 /// Settings choice of decoding and picture quality ([`options::Video`]), and
 /// `output` says whether the picture is drawn here or in the HDR window.
+///
+/// Never waits for the previous item's core: when one is still being
+/// destroyed the start is queued ([`Opening::Queued`]) and opened by
+/// [`open_queued`] on a later frame, once that core is gone or
+/// [`TEARDOWN_WAIT`] has passed.
 ///
 /// # Errors
 ///
@@ -206,20 +237,77 @@ pub fn start(
     video: options::Video,
     output: Output,
     repaint: &egui::Context,
-) -> Result<(), String> {
+) -> Result<Opening, String> {
     stop();
-    wait_for_teardowns(TEARDOWN_WAIT);
-    let player = Player::open(request, video, output, repaint)?;
-    ACTIVE.with(|slot| *slot.borrow_mut() = Some(player));
-    repaint.request_repaint();
-    Ok(())
+    let queued = QueuedStart {
+        request,
+        video,
+        output,
+        repaint: repaint.clone(),
+    };
+    QUEUED.with(|q| q.borrow_mut().hold(queued, Instant::now()));
+    Ok(match open_queued() {
+        Some(opened) => opened.map(|()| Opening::Opened)?,
+        None => Opening::Queued,
+    })
 }
 
-/// Stop and drop the playing item (no-op when nothing plays).
+/// Open the queued start once it may: `None` while there is none or it is
+/// still waiting for an earlier core, else whether it opened. Call it every
+/// frame; while it waits it asks the window for the next frame itself.
+///
+/// # Errors
+///
+/// As [`start`].
+pub fn open_queued() -> Option<Result<(), String>> {
+    let pending = TEARDOWNS.with(|t| t.borrow_mut().poll());
+    let ready = QUEUED.with(|q| {
+        let mut queue = q.borrow_mut();
+        let ready = queue.take_ready(pending, Instant::now(), TEARDOWN_WAIT);
+        if ready.is_none() {
+            if let Some(waiting) = queue.peek() {
+                waiting.repaint.request_repaint_after(TEARDOWN_POLL);
+            }
+        }
+        ready
+    });
+    let (queued, waited_out) = ready?;
+    if waited_out {
+        log::warn!(
+            "{pending} mpv core(s) still shutting down after {} ms; opening the next item anyway",
+            TEARDOWN_WAIT.as_millis()
+        );
+    }
+    let QueuedStart {
+        request,
+        video,
+        output,
+        repaint,
+    } = queued;
+    let opened = Player::open(request, video, output, &repaint).map(|player| {
+        ACTIVE.with(|slot| *slot.borrow_mut() = Some(player));
+    });
+    repaint.request_repaint();
+    Some(opened)
+}
+
+/// Run `f` against the start waiting in the queue, if one is.
+pub fn queued<R>(f: impl FnOnce(&PlayRequest) -> R) -> Option<R> {
+    QUEUED.with(|q| q.borrow().peek().map(|queued| f(&queued.request)))
+}
+
+/// Stop and drop the playing item, and any start still queued (no-op when
+/// nothing plays).
 ///
 /// The render context is freed here, so the window's GL context must be
 /// current; the core is destroyed on a background thread.
 pub fn stop() {
+    if let Some(dropped) = QUEUED.with(|q| q.borrow_mut().clear()) {
+        log::debug!(
+            "player: a queued start was dropped before it opened ({})",
+            dropped.request.rating_key
+        );
+    }
     // Taken out first, so the slot is not borrowed while the core goes.
     let player = ACTIVE.with(|slot| slot.borrow_mut().take());
     if let Some(player) = player {
@@ -232,17 +320,14 @@ pub fn stop() {
 ///
 /// For app exit: call it with the window's GL context still current, before
 /// that context goes, so the render context is freed while it can be and the
-/// process does not exit in the middle of libmpv's own shutdown.
+/// process does not exit in the middle of libmpv's own shutdown. This is the
+/// one place the UI thread waits on a core, and only for `wait`.
 pub fn shutdown(wait: Duration) {
     stop();
-    wait_for_teardowns(wait);
-}
-
-fn wait_for_teardowns(wait: Duration) {
     let pending = TEARDOWNS.with(|t| t.borrow_mut().wait(wait));
     if pending > 0 {
         log::warn!(
-            "{pending} mpv core(s) still shutting down after {} ms; carrying on",
+            "{pending} mpv core(s) still shutting down after {} ms; exiting anyway",
             wait.as_millis()
         );
     }
