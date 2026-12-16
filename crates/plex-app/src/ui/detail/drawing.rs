@@ -29,7 +29,8 @@ const PILL_HEIGHT: f32 = PILL[1];
 const CAST_ENTRY: f32 = CAST_COLUMN;
 /// Cast rows shown before "Show all".
 const CAST_ROWS: usize = 2;
-/// Width of the text beside an episode row's thumbnail.
+/// The narrowest the text beside an episode row's thumbnail is laid out: what
+/// the smallest window leaves it.
 const EPISODE_TEXT_WIDTH: f32 = 360.0;
 /// The gap between the lines of an episode row's text.
 const EPISODE_TEXT_GAP: f32 = theme::SPACING_BASE;
@@ -251,7 +252,10 @@ fn cast_row(ui: &mut Ui, item: &Item, artwork: &mut images::Artwork) {
         } else {
             format!("Show all {} cast and crew", people.len())
         };
-        let press = crate::ui::controls::button(ui, crate::ui::controls::Kind::Quiet, &label);
+        // The link sits on the page's art and backdrop, not on a panel.
+        let press = crate::ui::controls::Button::new(crate::ui::controls::Kind::Quiet, &label)
+            .over_art()
+            .show(ui);
         if press.clicked() {
             ui.data_mut(|d| d.insert_temp(expanded_id, !expanded));
         }
@@ -472,6 +476,13 @@ fn episode_rows(
     playing: bool,
 ) -> Option<Target> {
     let mut asked = None;
+    if page.episodes.is_empty() && page.season_empty {
+        crate::ui::legible::label(
+            ui,
+            theme::secondary("This season has no episodes on the server."),
+        );
+        return None;
+    }
     if page.episodes.is_empty() && !page.seasons.is_empty() && page.season_key.is_some() {
         loading_rows(ui);
         return None;
@@ -497,6 +508,8 @@ struct EpisodeText {
     summary: Option<Arc<Galley>>,
     /// The runtime, plus the resume line the server's own `viewOffset` implies.
     meta: Option<Arc<Galley>>,
+    /// The width the lines were laid out in.
+    width: f32,
 }
 
 impl EpisodeText {
@@ -520,13 +533,16 @@ impl EpisodeText {
 /// own pill would say. An unwatched row says nothing its click does not already
 /// say, so its meta line is its runtime alone or nothing at all.
 fn episode_text(ui: &mut Ui, episode: &Item) -> EpisodeText {
-    let caption = row_caption(episode);
-    let heading = ui.painter().layout(
-        caption,
-        theme::card_title(),
-        theme::palette().text,
+    // A wide page gives the text the room a summary reads well in, instead of
+    // cutting it to two short lines beside an empty window.
+    let width = theme::layout::reading_width(
+        ui.available_width() - EPISODE_THUMB[0] - theme::GAP,
         EPISODE_TEXT_WIDTH,
     );
+    let caption = row_caption(episode);
+    let heading = ui
+        .painter()
+        .layout(caption, theme::card_title(), theme::palette().text, width);
     let summary = episode
         .summary
         .as_deref()
@@ -537,7 +553,7 @@ fn episode_text(ui: &mut Ui, episode: &Item) -> EpisodeText {
                 summary.to_owned(),
                 theme::body(),
                 theme::palette().secondary,
-                EPISODE_TEXT_WIDTH,
+                width,
             );
             job.wrap.max_rows = EPISODE_SUMMARY_ROWS;
             ui.painter().layout_job(job)
@@ -550,17 +566,14 @@ fn episode_text(ui: &mut Ui, episode: &Item) -> EpisodeText {
         .collect::<Vec<String>>()
         .join("  ·  ");
     let meta_line = (!meta_text.is_empty()).then(|| {
-        ui.painter().layout(
-            meta_text,
-            theme::meta(),
-            theme::palette().secondary,
-            EPISODE_TEXT_WIDTH,
-        )
+        ui.painter()
+            .layout(meta_text, theme::meta(), theme::palette().secondary, width)
     });
     EpisodeText {
         heading,
         summary,
         meta: meta_line,
+        width,
     }
 }
 
@@ -576,7 +589,7 @@ pub(super) fn episode_row(
 ) -> bool {
     let text = episode_text(ui, episode);
     let row_size = vec2(
-        EPISODE_THUMB[0] + theme::GAP + EPISODE_TEXT_WIDTH,
+        EPISODE_THUMB[0] + theme::GAP + text.width,
         EPISODE_THUMB[1].max(text.height()),
     );
     let (rect, press) = ui.allocate_exact_size(

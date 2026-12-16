@@ -284,3 +284,42 @@ fn a_click_on_one_segmented_row_is_not_a_click_on_another() {
     );
     assert_eq!(picked, vec![(None, Some(0))]);
 }
+
+#[test]
+fn a_quiet_button_over_art_rests_in_a_brighter_ink() {
+    use crate::ui::theme;
+    let palette = theme::SMOKE.palette;
+    let rest = super::Look {
+        hovered: false,
+        pressed: false,
+        focused: false,
+    };
+    let panel = super::quiet_ink(&palette, rest, false);
+    let art = super::quiet_ink(&palette, rest, true);
+    assert_eq!(panel, palette.secondary);
+    assert_eq!(art, palette.art_caption);
+    // Against a mid-grey stretch of a picture the art ink still clears the
+    // 3:1 a control's label needs where the panel grey does not reach it.
+    let picture = theme::pixel([0x68, 0x68, 0x68]);
+    assert!(theme::contrast(art, picture) >= 3.0);
+    assert!(theme::contrast(art, picture) > theme::contrast(panel, picture));
+    // Pointed at, focused and pressed read the same wherever the button is.
+    for over_art in [false, true] {
+        let hovered = super::Look {
+            hovered: true,
+            ..rest
+        };
+        let focused = super::Look {
+            focused: true,
+            ..rest
+        };
+        let pressed = super::Look {
+            pressed: true,
+            hovered: true,
+            ..rest
+        };
+        assert_eq!(super::quiet_ink(&palette, hovered, over_art), palette.text);
+        assert_eq!(super::quiet_ink(&palette, focused, over_art), palette.text);
+        assert_eq!(super::quiet_ink(&palette, pressed, over_art), palette.muted);
+    }
+}

@@ -92,8 +92,28 @@ pub fn show(
         );
         height = height.max(panel_origin.y - origin.y + panel_height);
     }
-    ui.allocate_exact_size(vec2(width, height + GAP), Sense::hover());
+    // The column's controls are placed at their own positions, and one of
+    // them (the background link) is laid out by a child `Ui`, which moves
+    // this one's cursor down past it. Only what is left of the head is
+    // reserved, so the head is counted once and the section under it starts
+    // one gap below, not a second head's height further down.
+    let reserved = ui.cursor().min.y - origin.y;
+    ui.allocate_exact_size(vec2(width, remaining(height, reserved)), Sense::hover());
     action
+}
+
+/// The height still to reserve under a head `height` tall when the layout has
+/// already moved `reserved` points down it: the rest of the head and the gap
+/// after it. Never negative, and a cursor that has not moved (or a broken
+/// measure) reserves the whole head.
+#[must_use]
+pub(super) fn remaining(height: f32, reserved: f32) -> f32 {
+    let reserved = if reserved.is_finite() {
+        reserved.max(0.0)
+    } else {
+        0.0
+    };
+    (height + GAP - reserved).max(0.0)
 }
 
 /// The text column from `origin`: heading, episode line, meta, summary and
@@ -179,6 +199,7 @@ fn column_block(
         let clicked = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 Button::new(Kind::Quiet, label)
+                    .over_art()
                     .hint(hint)
                     .show(ui)
                     .clicked()

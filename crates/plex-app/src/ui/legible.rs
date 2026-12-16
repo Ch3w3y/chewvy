@@ -26,6 +26,14 @@ pub fn on_art(painter: &Painter, pos: Pos2, galley: Arc<Galley>) {
     painter.galley(pos, galley, theme.palette.text);
 }
 
+/// As [`on_art`], with `ink` colouring what the galley left to the painter:
+/// for a line over artwork that is not in the primary text colour (a quiet
+/// link, a caption).
+pub fn on_art_in(painter: &Painter, pos: Pos2, galley: Arc<Galley>, ink: Color32) {
+    paint(painter, pos, &galley, &theme::current().art_shadow);
+    painter.galley(pos, galley, ink);
+}
+
 /// `glyph` centred on `center` over an item's artwork in `tint`, over the
 /// same dark copies a line of text there gets.
 pub fn icon_on_art(painter: &Painter, glyph: Icon, center: Pos2, tint: Color32) {

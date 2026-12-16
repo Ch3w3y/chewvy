@@ -164,6 +164,7 @@ pub struct Button<'a> {
     label: &'a str,
     wide: bool,
     hint: Option<&'a str>,
+    over_art: bool,
 }
 
 impl<'a> Button<'a> {
@@ -174,6 +175,7 @@ impl<'a> Button<'a> {
             label,
             wide: false,
             hint: None,
+            over_art: false,
         }
     }
 
@@ -186,6 +188,16 @@ impl<'a> Button<'a> {
     /// What a tooltip says about it.
     pub fn hint(mut self, hint: &'a str) -> Self {
         self.hint = Some(hint);
+        self
+    }
+
+    /// The button sits straight on artwork or the backdrop, with no panel
+    /// under it. A quiet button is only its label, so there it is drawn in
+    /// the ink captions over art use and over the theme's art shadows;
+    /// without this its resting grey sinks into a bright or busy picture.
+    /// The other kinds bring their own plate and are unchanged.
+    pub fn over_art(mut self) -> Self {
+        self.over_art = true;
         self
     }
 
@@ -253,12 +265,14 @@ impl<'a> Button<'a> {
                 );
                 palette.text
             }
-            Kind::Quiet if look.pressed => palette.muted,
-            Kind::Quiet if look.hovered || look.focused => palette.text,
-            Kind::Quiet => palette.secondary,
+            Kind::Quiet => quiet_ink(&palette, look, self.over_art),
         };
         let text = Rect::from_center_size(rect.center(), galley.size());
-        painter.galley(text.min, galley, ink);
+        if self.kind == Kind::Quiet && self.over_art {
+            crate::ui::legible::on_art_in(painter, text.min, galley, ink);
+        } else {
+            painter.galley(text.min, galley, ink);
+        }
         if self.kind == Kind::Quiet && look.hovered {
             let y = text.bottom() + 1.0;
             painter.line_segment(
@@ -269,6 +283,23 @@ impl<'a> Button<'a> {
         if look.focused {
             focus_ring(painter, rect, radius);
         }
+    }
+}
+
+/// A quiet button's ink in `look`. Pointed at or focused it is the primary
+/// text colour; pressed it dips; at rest it is the secondary grey on a
+/// panel, and the brighter caption ink over artwork, where that grey can
+/// fall under the contrast a control's label needs.
+#[must_use]
+pub(crate) fn quiet_ink(palette: &theme::Palette, look: Look, over_art: bool) -> egui::Color32 {
+    if look.pressed {
+        palette.muted
+    } else if look.hovered || look.focused {
+        palette.text
+    } else if over_art {
+        palette.art_caption
+    } else {
+        palette.secondary
     }
 }
 
