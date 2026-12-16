@@ -63,10 +63,29 @@ pub fn show(
     );
     let episode = home::hero_episode_line(item)
         .map(|line| painter.layout(line, theme::semibold(15.0), theme::palette().accent, width));
+    // A short hero (a short window) gives the summary only the lines left
+    // once the heading, meta and buttons are placed, so the block never runs
+    // down into the first shelf.
+    let fixed = [
+        heading.height(),
+        META_HEIGHT,
+        episode.as_ref().map_or(0.0, |g| g.rect.height()),
+        BUTTON[0],
+        14.0,
+    ];
+    let line = painter
+        .layout_no_wrap(
+            "A".to_owned(),
+            theme::medium(15.5),
+            theme::palette().art_body,
+        )
+        .rect
+        .height();
+    let lines = summary_rows(hero.height() - theme::PAGE_TOP - BOTTOM, &fixed, line);
     let summary = item
         .summary
         .as_deref()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && lines > 0)
         .map(|summary| {
             let mut job = LayoutJob::simple(
                 summary.to_owned(),
@@ -74,7 +93,7 @@ pub fn show(
                 theme::palette().art_body,
                 SUMMARY_WIDTH.min(width),
             );
-            job.wrap.max_rows = SUMMARY_ROWS;
+            job.wrap.max_rows = lines;
             painter.layout_job(job)
         });
 
@@ -120,6 +139,25 @@ pub fn show(
     top += BUTTON[0] + ROW_GAP - 4.0;
     source_line(&painter, pos2(left, top), &source.0, source.1);
     pick
+}
+
+/// How many summary lines (at most [`SUMMARY_ROWS`]) fit in a block `room`
+/// tall whose other rows are `fixed` (a row of 0 is absent), each summary
+/// line `line` tall. The summary is the one part of the block that can give
+/// way: the title, the meta line and the buttons always show.
+#[must_use]
+pub(super) fn summary_rows(room: f32, fixed: &[f32], line: f32) -> usize {
+    if line.is_nan() || line <= 0.0 || !room.is_finite() {
+        return SUMMARY_ROWS;
+    }
+    let present = fixed.iter().filter(|h| **h > 0.0).count() as f32;
+    // The summary is one more row, so it brings one more gap.
+    let taken = fixed.iter().sum::<f32>() + ROW_GAP * present + 6.0;
+    let rows = ((room - taken) / line).floor();
+    if rows.is_nan() || rows < 1.0 {
+        return 0;
+    }
+    (rows as usize).min(SUMMARY_ROWS)
 }
 
 /// How far the shade behind the text reaches past the text block: left,

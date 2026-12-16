@@ -36,6 +36,8 @@
 //! part of a component's shape, like its radius; the ink is the palette's.
 //!
 //! Radii, spacing, the type scale and the fonts are constants of this module.
+//! What depends on the window (width classes, how wide text may run, the
+//! television's zoom and safe area) is a function in [`layout`].
 //!
 //! Two colours are fixed and are not tokens: [`UNTINTED`] (artwork is never
 //! tinted) and [`LETTERBOX`] (what surrounds video). They live here too, so
@@ -59,6 +61,9 @@
 //! current theme, so every panel, frame and widget inherits the tokens, radii,
 //! type scale and spacing instead of egui's defaults.
 
+/// How a page's measures follow its window: width classes, the reading
+/// width, content gutters, and the ten-foot density's zoom and safe area.
+pub mod layout;
 mod tokens;
 
 #[cfg(test)]

@@ -56,9 +56,21 @@ All notable changes to Chewvy are recorded here. The format follows
   server, and a Plex item's stop named the position it started at.
   Closing the window during playback reports the last position and ends the
   server's stream session.
+- A title's page no longer leaves a screen of empty space under its buttons:
+  Seasons and Cast start right below them. A season with no episodes says so
+  instead of showing loading rows for ever.
+- Home in a short window: the featured title gives way so the first shelf
+  shows, and its summary shortens rather than running into the shelf.
+- "Use as background" and "Show all cast" stay readable over bright artwork.
 
 ### Changed
 
+- An episode's summary uses the width a wide window has, up to a comfortable
+  reading width, instead of two short lines.
+- `docs/UI_REVIEW.md` reviews the interface across window sizes, scale
+  factors and aspect ratios and proposes a television layout;
+  `ui/theme/layout.rs` holds the layout tokens it is built on.
+  `docs/KEYBOARD.md` lists Tab, Enter and the interface-size keys.
 - Settings > Playback has a Video quality choice (Low, Balanced, High). The
   new default, Balanced, drops mpv's high-quality profile and its
   high-precision passes, which took up to a few hundred MiB of graphics

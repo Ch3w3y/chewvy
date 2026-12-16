@@ -9,6 +9,13 @@ Every key Chewvy answers, by screen. The keys come from
 | Key | Action |
 |---|---|
 | F11 | Enter or leave full screen |
+| Tab, Shift+Tab | Move the keyboard focus to the next or the previous control. A ring shows where it is. |
+| Enter, Space | Press the focused control |
+| Ctrl + `+`, Ctrl + `-` | Make the whole interface larger or smaller |
+| Ctrl + 0 | Back to the normal size |
+
+The interface size is for this run only: Chewvy starts at the normal size.
+Space presses a control only while browsing. In the player it plays or pauses.
 
 ## Browsing
 

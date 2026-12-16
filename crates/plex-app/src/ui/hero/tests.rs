@@ -108,8 +108,27 @@ fn hero_text_holds_over_white_art_at_the_scrim_s_darkest_stop() {
 #[test]
 fn the_hero_takes_its_share_of_the_window_within_bounds() {
     assert_eq!(height(900.0), 540.0);
-    assert_eq!(height(500.0), 440.0);
+    assert!((height(800.0) - 480.0).abs() < 0.01);
     assert_eq!(height(2160.0), 560.0);
+}
+
+#[test]
+fn a_short_window_keeps_the_first_shelf_in_view() {
+    // The smallest window the host allows is 560 points tall: the hero gives
+    // way so the shelf's title and the top of its cards still show.
+    assert_eq!(height(560.0), 360.0);
+    assert!(560.0 - height(560.0) >= 200.0);
+    // Shorter still (a tiled or snapped window), the hero keeps its floor.
+    assert_eq!(height(300.0), 360.0);
+    assert_eq!(height(0.0), 360.0);
+    assert_eq!(height(f32::NAN), 360.0);
+    // It never shrinks as the window grows.
+    let mut last = 0.0;
+    for h in (300..2400).step_by(20) {
+        let now = height(h as f32);
+        assert!(now >= last, "{h}: {now} < {last}");
+        last = now;
+    }
 }
 
 #[test]
@@ -132,4 +151,22 @@ fn wide_windows_crop_the_art_from_the_bottom_so_heads_stay() {
     assert_eq!(uv.min.y, 0.0);
     assert!(uv.max.y < 1.0);
     assert!((uv.width() - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn the_summary_gives_way_in_a_short_hero() {
+    use super::block::summary_rows;
+    // Title, meta line, buttons and the source line, as a plain-title hero has.
+    let fixed = [44.0, 22.0, 0.0, 44.0, 14.0];
+    // A tall hero has room for all three lines.
+    assert_eq!(summary_rows(460.0, &fixed, 20.0), 3);
+    // The floor height (360) less the top and bottom room still fits them.
+    assert_eq!(summary_rows(360.0 - 64.0 - 36.0, &fixed, 20.0), 3);
+    // A logo in place of the title leaves fewer, then none.
+    let logo = [140.0, 22.0, 20.0, 44.0, 14.0];
+    assert!(summary_rows(260.0, &logo, 20.0) < 3);
+    assert_eq!(summary_rows(200.0, &logo, 20.0), 0);
+    // A broken measure falls back to the full summary rather than hiding it.
+    assert_eq!(summary_rows(f32::NAN, &fixed, 20.0), 3);
+    assert_eq!(summary_rows(400.0, &fixed, 0.0), 3);
 }
