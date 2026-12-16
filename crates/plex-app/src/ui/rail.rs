@@ -516,6 +516,17 @@ fn compact_contents(ui: &mut Ui, rows: &Rows<'_>, field: &mut Field<'_>) -> Opti
         rooms,
     } = *rows;
     let mut choice = None;
+    // The strip is the same column to the focus engine as the full rail:
+    // beside the page, entered at the button of the screen on show.
+    crate::ui::tenfoot::screen(ui.ctx(), current);
+    crate::ui::tenfoot::enter(
+        ui.ctx(),
+        "rail",
+        crate::ui::tenfoot::Group::column()
+            .sealed()
+            .chrome()
+            .remembering(),
+    );
     ui.spacing_mut().item_spacing.y = ROW_GAP + 4.0;
     let (logo, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
     let size = 26.0;
@@ -573,6 +584,7 @@ fn compact_contents(ui: &mut Ui, rows: &Rows<'_>, field: &mut Field<'_>) -> Opti
             choice = Some(Choice::Go(entry.clone()));
         }
     }
+    crate::ui::tenfoot::leave(ui.ctx());
     choice
 }
 
@@ -621,6 +633,9 @@ fn server_button(
     });
     let rect = slot.rect;
     paint_face(ui, &slot.response, rect, lit || open);
+    if lit {
+        crate::ui::tenfoot::prefer(&slot.response);
+    }
     let mark = marks::source_width(origin, 10.0);
     marks::paint_source(
         ui.painter(),
@@ -642,6 +657,9 @@ fn icon_button(ui: &mut Ui, glyph: Icon, selected: bool, tip: &str) -> egui::Res
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
     let response = crate::ui::cards::pointer(response);
     icon_face(ui, &response, glyph, selected);
+    if selected {
+        crate::ui::tenfoot::prefer(&response);
+    }
     response
 }
 

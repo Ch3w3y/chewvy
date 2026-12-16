@@ -157,7 +157,15 @@ pub fn menu(chip: &Slot, contents: impl FnOnce(&mut Ui)) -> bool {
 pub fn menu_row(ui: &mut Ui, label: &str, checked: bool) -> bool {
     let width = ui.available_width().max(MENU_WIDTH + CHECK_COLUMN);
     let height = crate::ui::tenfoot::target(ui.ctx(), HEIGHT);
-    controls::option_row_sized(ui, label, checked, Vec2::new(width, height)).clicked()
+    let clicked =
+        controls::option_row_sized(ui, label, checked, Vec2::new(width, height)).clicked();
+    // egui closes a menu on a pointer click anywhere; a row pressed with
+    // Enter is no pointer click, and would leave the menu up holding the
+    // arrows over the screen it just opened.
+    if clicked {
+        ui.close();
+    }
+    clicked
 }
 
 /// The tick that marks the row of a chip's menu that is in effect.

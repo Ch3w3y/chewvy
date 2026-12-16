@@ -8,6 +8,8 @@ All notable changes to Chewvy are recorded here. The format follows
 
 ### Fixed
 
+- A menu row chosen with Enter closes its menu and leaves the focus on the
+  screen it opened, instead of staying up over it.
 - A library's keyboard selection no longer pulls the focus back from a chip
   or the sidebar, moving it past the last visible row scrolls the grid to it,
   and Down from the last full row reaches a shorter last row.

@@ -303,6 +303,16 @@ fn decide(
         page,
     };
 
+    if screen_changed && !state.prev.manual {
+        state.pending = driven.then_some(Pending {
+            since: keys.time,
+            fallback: None,
+        });
+        // A menu row that opened this screen: the focus belongs to the new
+        // page, not back on the button whose menu it was.
+        state.return_to = None;
+    }
+
     // A menu or a dialog holds the focus while it is drawn, and gives it
     // back to whatever opened it.
     if let Some(trap) = map.trap() {
@@ -321,12 +331,6 @@ fn decide(
         }
     }
 
-    if screen_changed && !state.prev.manual {
-        state.pending = driven.then_some(Pending {
-            since: keys.time,
-            fallback: None,
-        });
-    }
     if keys.pointer && !ten_foot {
         state.pending = None;
     }
