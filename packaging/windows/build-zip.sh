@@ -23,9 +23,9 @@ Options:
 
 Environment:
   MPV_DIR       unpacked libmpv development package in the shinchiro
-                mpv-dev-x86_64-*.7z layout (include/mpv/*.h + libmpv.dll.a +
-                libmpv-2.dll). Required: it is both what the build links for
-                -lmpv and where the runtime libmpv-2.dll comes from.
+                mpv-dev-x86_64-*.7z layout (include/mpv/*.h + libmpv-2.dll).
+                Required: the build reads the headers from it, and the
+                runtime libmpv-2.dll (loaded at start, not linked) comes from it.
   MINGW_DLL_DIR colon-separated extra directories searched for mingw runtime
                 DLLs, ahead of the built-in candidates
   OBJDUMP       PE-capable objdump to read import tables with
@@ -96,7 +96,7 @@ if [[ $SKIP_BUILD -eq 0 ]]; then
     export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
     if [[ -z ${MPV_DIR:-} ]]; then
         fail "MPV_DIR is not set: point it at an unpacked libmpv dev package \
-(the shinchiro mpv-dev-x86_64-*.7z layout); the build needs libmpv.dll.a and \
+(the shinchiro mpv-dev-x86_64-*.7z layout); the build needs its headers and \
 this script takes libmpv-2.dll from the same package"
     fi
     echo "build-zip.sh: cargo build --release --locked --target $TARGET (jobs=${CARGO_BUILD_JOBS})"

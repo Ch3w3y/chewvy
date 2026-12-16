@@ -60,10 +60,15 @@ The installer is not code-signed. Choose **More info**, then **Run anyway**.
 Compare the download with `SHA256SUMS` first if you want to be sure of it.
 See [Check a download](INSTALL.md#check-a-download).
 
-### Windows: `vulkan-1.dll` was not found
+### Windows: "the video player could not be loaded" or `vulkan-1.dll` was not found
 
-The bundled mpv loads the Vulkan loader, which a graphics driver installs.
-Install or update the driver for your GPU.
+Chewvy loads its bundled player, `libmpv-2.dll`, when it starts, and that DLL
+needs the Vulkan loader (`vulkan-1.dll` in `System32`), which a graphics
+driver installs. When either is missing Chewvy says so in a message before its
+window opens, with the Windows error text; the same message is in the log
+(`%LOCALAPPDATA%\chewvy\logs\chewvy.log`). Install or update the driver for
+your GPU, and check that `libmpv-2.dll` is still next to `chewvy.exe`. Remote
+desktop sessions and virtual machines often have no Vulkan runtime.
 
 ### macOS: "Chewvy cannot be opened"
 

@@ -52,21 +52,14 @@ jobs:
 
       - name: Fetch the pinned libmpv development package
         # The package ships include/mpv/*.h, libmpv-2.dll and libmpv.dll.a.
-        # The build script reads the API version from the headers and links
-        # -lmpv, which MSVC resolves as mpv.lib. libmpv.dll.a is already an
-        # archive of COFF short import objects (the format lib.exe writes;
-        # measured on this pin with llvm-objdump, and lld-link links against
-        # it), so a copy under the MSVC name is the import library.
-        #
-        # Once libmpv is loaded at run time instead of import-linked, the
-        # build no longer needs mpv.lib, and this step still provides the
-        # headers and the DLL.
+        # The build script reads the API version from the headers; on Windows
+        # libmpv is loaded at run time (crates/plex-player/src/api.rs), so no
+        # import library is linked and only the headers and the DLL are used.
         run: |
           tmp=$(cygpath -m "$RUNNER_TEMP")
           curl -fL "$MPV_DEV_URL" -o "$tmp/mpv-dev.7z"
           printf '%s  %s\n' "$MPV_DEV_SHA256" "$tmp/mpv-dev.7z" | sha256sum -c -
           7z x -y "-o$tmp/mpv" "$tmp/mpv-dev.7z" >/dev/null
-          cp "$tmp/mpv/libmpv.dll.a" "$tmp/mpv/mpv.lib"
           echo "MPV_DIR=$tmp/mpv" >> "$GITHUB_ENV"
 
       - name: Put libmpv next to the test binaries

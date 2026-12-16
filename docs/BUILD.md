@@ -53,14 +53,11 @@ $env:MPV_DIR = "$PWD\mpv"
 cargo build --release --locked -p plex-app
 ```
 
-The build script reads the API version from `$MPV_DIR\include\mpv\client.h`
-and links `-lmpv`, which resolves `libmpv.dll.a` with MinGW and `mpv.lib` with
-MSVC. The shinchiro package ships no `mpv.lib`, but its `libmpv.dll.a` is
-already in the MSVC import-library format, so for an MSVC build copy it:
-
-```powershell
-Copy-Item mpv\libmpv.dll.a mpv\mpv.lib
-```
+The build script reads the API version from `$MPV_DIR\include\mpv\client.h`.
+On Windows nothing links against libmpv: Chewvy loads `libmpv-2.dll` when it
+starts, searching only its own folder and `System32` (never the current
+directory or `PATH`), so no import library (`libmpv.dll.a` / `mpv.lib`) is
+needed. `CHEWVY_LIBMPV` may name an absolute path to a different DLL.
 
 `libmpv-2.dll` must be next to `chewvy.exe` at run time (and next to the test
 executables in `target\debug\deps` for `cargo test`), together with

@@ -264,9 +264,8 @@ in `rust-toolchain.toml`, so it checks the Windows code paths rather than the
 MinGW-built release binaries. It:
 
 1. fetches the libmpv development package `release.yml` bundles, at the same
-   pin and SHA-256, and copies its `libmpv.dll.a` to `mpv.lib` (the archive
-   already holds COFF short import objects, the format MSVC's `lib.exe`
-   writes);
+   pin and SHA-256, for its headers and `libmpv-2.dll` (libmpv is loaded at
+   run time on Windows, so no import library is needed);
 2. puts `libmpv-2.dll`, and `vulkan-1.dll` when the runner has none in
    `System32` (the loader from MSYS2's `mingw-w64-ucrt-x86_64-vulkan-loader`,
    which pacman verifies), next to the test executables in
