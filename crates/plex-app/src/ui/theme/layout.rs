@@ -164,6 +164,27 @@ impl Density {
     }
 }
 
+/// The density the window is drawn at this frame.
+///
+/// One value per window, kept in egui's memory so every screen reads the same
+/// one without it being threaded through each `show` call. The app shell sets
+/// it at the top of a frame ([`set_density`]) from the stored layout choice;
+/// screens only read it. `Desktop` until set.
+#[must_use]
+pub fn density(ctx: &egui::Context) -> Density {
+    ctx.data(|d| d.get_temp::<Density>(density_id()))
+        .unwrap_or_default()
+}
+
+/// Record the density for this window; see [`density`].
+pub fn set_density(ctx: &egui::Context, density: Density) {
+    ctx.data_mut(|d| d.insert_temp(density_id(), density));
+}
+
+fn density_id() -> egui::Id {
+    egui::Id::new("chewvy-layout-density")
+}
+
 /// The zoom factor (what `egui::Context::set_zoom_factor` takes) that draws
 /// a ten-foot layout on a screen `physical_height` pixels tall whose own
 /// scale factor is `native_scale`: the one that makes the screen
@@ -194,6 +215,14 @@ pub fn safe_area(screen: Rect, overscan: f32) -> Rect {
 mod tests {
     use super::*;
     use egui::{pos2, vec2};
+
+    #[test]
+    fn density_defaults_to_desktop_and_round_trips() {
+        let ctx = egui::Context::default();
+        assert_eq!(density(&ctx), Density::Desktop);
+        set_density(&ctx, Density::TenFoot);
+        assert_eq!(density(&ctx), Density::TenFoot);
+    }
 
     #[test]
     fn the_width_classes_meet_at_their_breakpoints() {
