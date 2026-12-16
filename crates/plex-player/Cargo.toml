@@ -16,6 +16,19 @@ raw-window-handle = { workspace = true }
 # `plex-core`'s error enums; the version is the workspace pin frozen in Cargo.lock.
 thiserror = { workspace = true }
 
+# Windows loads libmpv-2.dll at run time (`src/api.rs`) instead of importing it,
+# so a PC without the Vulkan runtime libmpv imports gets the app's own dialog,
+# not the Windows loader's. The version is the one already frozen in Cargo.lock
+# (glutin and clang-sys use it); `LoadLibraryExW` search flags come from its
+# `os::windows` module.
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8.9"
+
+[dev-dependencies]
+# The Linux unit test that resolves the whole table from a dlopen'd libmpv,
+# through the same resolver Windows uses.
+libloading = "0.8.9"
+
 [build-dependencies]
 pkg-config = { workspace = true }
 bindgen = { workspace = true, optional = true }

@@ -21,8 +21,18 @@
 //! # unsafe policy
 //!
 //! The workspace denies `unsafe_code`. The only modules that use unsafe are the
-//! generated bindings ([`ffi`]) and [`mpv_link`], each of which carries a scoped
-//! `#[allow(unsafe_code)]` plus a `SAFETY:` note on every block. `cargo clippy
+//! generated bindings ([`ffi`]), the function table ([`api`]), [`mpv_link`] and
+//! [`render_link`], each of which carries a scoped `#[allow(unsafe_code)]` plus
+//! a `SAFETY:` note on every block.
+//!
+//! # Reaching libmpv
+//!
+//! Every libmpv call goes through one [`api::Api`] table that [`load`] fills
+//! once per process and checks against the client API this crate needs. On
+//! Windows the library is loaded at run time from the exe's folder and System32
+//! (so a missing `libmpv-2.dll` or `vulkan-1.dll` is an error the app can
+//! explain, not a loader failure before `main`); elsewhere it is linked and the
+//! table holds the linked functions. `cargo clippy
 //! --all-targets -- -D warnings` is the gate that proves no other module does.
 //!
 //! Rendering into an app-owned FBO (OpenGL render API) is milestone M5/M6 work;
@@ -61,6 +71,10 @@
 pub mod ffi {
     include!("mpv_bindings.rs");
 }
+
+/// The libmpv function table, its runtime loader and client-API check.
+#[cfg(feature = "libmpv-ffi")]
+pub mod api;
 
 pub mod commands;
 pub mod events;
@@ -110,6 +124,8 @@ pub use mock::MockLink;
 pub use state::{observed_format, ObservedState};
 pub use tracks::TrackSelection;
 
+#[cfg(feature = "libmpv-ffi")]
+pub use api::{load, Api, ClientApi, LoadError};
 #[cfg(feature = "libmpv-ffi")]
 pub use mpv_link::{build_time_version, FfiPlayer};
 
