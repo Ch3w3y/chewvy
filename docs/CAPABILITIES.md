@@ -30,6 +30,20 @@ a Windows Chewvy stayed in step with a Linux one in a Plex Watch Together room
 draws with software OpenGL, so none of these runs says anything about hardware
 decoding, HDR or frame rates on Windows.
 
+## Video: hardware decoding on Windows (expected, not measured)
+
+No Windows machine with a real GPU has played video yet. What follows is what
+mpv's source says the bundled libmpv (0.42) does with the app's settings
+(Decoding: Auto, `hwdec=auto-safe`); the derivation with file and line
+references is `docs/HARDWARE_DECODE.md` section g. Each row stays "expected"
+until the log line `mpv hwdec-current` has been read on that GPU.
+
+| GPU | Main window (WGL, the default) | Main window, `CHEWVY_GL=angle` (experimental, ANGLE DLLs not shipped) | HDR window (`vo=gpu-next`, `gpu-api=d3d11`) |
+|---|---|---|---|
+| NVIDIA | expected `nvdec`, zero-copy | expected `d3d11va`, zero-copy | expected `d3d11va`, zero-copy |
+| AMD, Intel | expected `d3d11va-copy`: decoded on the GPU, each frame copied through system memory | expected `d3d11va`, zero-copy | expected `d3d11va`, zero-copy |
+| Codecs the GPU cannot decode | software | software | software |
+
 ## Video: direct play
 
 Measured on the Linux development machine with mpv 0.41 and FFmpeg 9.0

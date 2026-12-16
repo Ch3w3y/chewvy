@@ -46,6 +46,20 @@ All notable changes to Chewvy are recorded here. The format follows
   Software, and the earlier on/off switch carries over. Fewer spare decoder
   frames, a smaller artwork budget and narrower artwork fetches also cut
   graphics memory use.
+- Windows: the HDR window asks mpv for Direct3D 11 by name (`gpu-api=d3d11`)
+  instead of relying on mpv's default order, which keeps HDR output and
+  zero-copy `d3d11va` decoding in that window.
+
+### Added
+
+- Windows, experimental: `CHEWVY_GL=angle` draws the main window through
+  ANGLE (OpenGL ES over Direct3D 11) when `libEGL.dll` and `libGLESv2.dll`
+  are placed next to `chewvy.exe`, so AMD and Intel GPUs can hand decoded
+  frames to the picture without a copy. ANGLE is not shipped; without it, or
+  if it fails, the window uses OpenGL (WGL) as before.
+  `docs/HARDWARE_DECODE.md` section g also records, from mpv's source, that
+  the Auto decoding choice already keeps hardware decoding on every Windows
+  GPU (`nvdec` on NVIDIA, `d3d11va-copy` on AMD and Intel).
 
 ## [0.4.0] - 2026-11-15
 

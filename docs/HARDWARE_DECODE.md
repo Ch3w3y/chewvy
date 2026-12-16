@@ -28,7 +28,9 @@ choice of `hwdec=auto-safe` (Auto), `auto-copy-safe` (Hardware copy-back) or
 `no` (Software); `hwdec-extra-frames` is 1, 2 while deinterlacing and 3 with
 Smooth motion (`player/prefs.rs`); the render context is
 OpenGL through `GlutinResolver` (WGL/EGL/CGL via
-`glutin Display::get_proc_address`).
+`glutin Display::get_proc_address`). On Windows the window's context is WGL;
+`CHEWVY_GL=angle` opts into an experimental ANGLE (EGL/GLES 3.0) context, and
+the HDR window pins `gpu-api=d3d11` (section g).
 
 ## a) How hardware decode and GL rendering actually connect
 
@@ -129,11 +131,12 @@ Per-platform notes:
   `--gpu-context=angle` (Windows 8+ only)", and dxva2 additionally allows
   `--gpu-context=dxinterop` [H]. Under the render API, render_gl.h says ANGLE
   is required for zero-copy (native WGL would need GL/DX interop "in theory")
-  [H]. **Consequence [U until probed]:** our current native-WGL glutin context
-  most likely ends up at `d3d11va-copy`/`vaapi-copy` or software, not
-  zero-copy — the probe must record `hwdec-current` on a Windows host.
-  A glutin/WGL + ANGLE experiment (`gpu-context=angle` over ANGLE's EGL) is
-  the route to Windows zero-copy without leaving GL [U].
+  [H]. **Consequence, now read in mpv's source (section g) [H]:** under the
+  native-WGL glutin context `hwdec=auto-safe` gives zero-copy `nvdec` on
+  NVIDIA and `d3d11va-copy` on AMD and Intel — hardware decoding with a copy,
+  not software. ANGLE (`CHEWVY_GL=angle`, experimental) is the route to
+  `d3d11va` zero-copy without leaving GL; whether it works on a real
+  Windows GPU is still [U].
 - **macOS.** render_gl.h requires a current CGL context [H];
   `hwdec_mac_gl.c` is the actual videotoolbox→GL IOSurface bridge and requires
   OpenGL ≥ 3.0 [H content]. Note a documentation wrinkle: `options.rst`
@@ -335,8 +338,9 @@ project's no-overclaim rule.
      item; on the development host that line flips from `vulkan-copy` to
      `vaapi` exactly when the native display is passed.
    - **Windows:** record `hwdec-current` on a real Windows host under native
-     WGL (expected `*‑copy`/software). Only if zero-copy matters later, try
-     ANGLE (`gpu-context=angle`) before any other render backend.
+     WGL (expected from source: `nvdec` on NVIDIA, `d3d11va-copy` on AMD and
+     Intel — section g) and under the experimental ANGLE context
+     (`CHEWVY_GL=angle`, expected `d3d11va`).
    - **macOS:** measure whether `videotoolbox` initializes under the render
      API despite the "(macOS only)" docs wording above.
    - **Matrix rows:** one capability-matrix entry per (OS, GPU family, codec,
@@ -489,6 +493,156 @@ reaching a display through it has not been measured on Windows or macOS.
 4. **Re-check at every mpv update** whether the render API gained gpu-next
    — if/when it does, A collapses back into B and the window hand-off
    disappears.
+
+## g) Windows: what the render API can do under WGL and under ANGLE (2026-12-16)
+
+Read in mpv's own source, not the manual: tag **v0.42.0** (the bundled
+Windows libmpv is shinchiro's `mpv v0.42.0-19-ga61f6c3ab`, the version string
+inside the pinned `libmpv-2.dll`) and tag **v0.37.0** (the oldest libmpv the
+app accepts). Line numbers are v0.42.0 unless marked; every claim below was
+checked in both tags unless it says otherwise. [H] throughout, except the
+rows marked [U], which no Windows GPU has measured.
+
+### What the bundled libmpv contains
+
+`strings` on the pinned `libmpv-2.dll` lists the interop drivers `d3d11-egl`,
+`dxva2-egl`, `dxva2-dxinterop` and `cuda`, and the text `LIBEGL.DLL`; its
+import table has `OPENGL32.dll` and `vulkan-1.dll` but no `libEGL.dll`. So
+ANGLE support is compiled in and loaded at run time, not linked
+(`video/out/opengl/angle_dynamic.c:8-38`: without `HAVE_EGL_ANGLE_LIB`,
+`LoadLibraryW(L"LIBEGL.DLL")` at `:24`).
+
+### The interops the OpenGL render API can load
+
+The render API loads every interop driver up front
+(`video/out/gpu/libmpv_gpu.c:94` passes `load_all_by_default = true`;
+`video/out/gpu/hwdec.c:281-285` turns that into `"all"`). Each then checks
+the context it was given:
+
+| interop (`ra_hwdec_drivers`, `hwdec.c:42-80`) | needs | under WGL | under ANGLE |
+| --- | --- | --- | --- |
+| `d3d11-egl` (d3d11va zero-copy) | GL renderer, ANGLE's `libEGL.dll` loadable, a current EGL display and context with `EGL_ANGLE_d3d_share_handle_client_buffer`, `EGL_ANGLE_stream_producer_d3d_texture`, `GL_OES_EGL_image_external_essl3` or `GL_NV_EGL_stream_consumer_external`, `EGL_EXT_device_query` (`opengl/hwdec_d3d11egl.c:90-111`); it takes ANGLE's own D3D11 device (`:157`) | fails: no current EGL display (`:95-97`) | loads [U on hardware] |
+| `dxva2-egl` | the same ANGLE/EGL checks (`opengl/hwdec_dxva2egl.c`, init) | fails | loads, but `dxva2` is not on the `auto-safe` whitelist (below) |
+| `dxva2-dxinterop` (WGL_NV_DX_interop) | `MPGL_CAP_DXINTEROP` **and** the native resource `dxinterop_device_HANDLE` (`opengl/hwdec_dxva2gldx.c:66-73`), which only mpv's own `dxinterop` window adds (`opengl/context_dxinterop.c:558`); the render API maps only X11/Wayland/DRM parameters to native resources (`gpu/libmpv_gpu.c:29-45`) | **cannot load** — the "in theory GL/DX interop" of `render_gl.h:90` is not reachable through the render API | fails |
+| `cuda` (nvdec zero-copy) | any GL renderer ≥ 2.1 / ES 3.0 (`hwdec/hwdec_cuda_gl.c:106-118`) and a CUDA device behind the current GL context (`cuGLGetDevices`, `:126`) | loads on NVIDIA when the window's context runs on the NVIDIA GPU | loads only if CUDA-GL interop accepts ANGLE's context [U] |
+| `d3d11va` (vo=gpu/gpu-next D3D11) | a D3D11 renderer (`d3d11/hwdec_d3d11va.c:111`) | never: the render API here is GL | never |
+| `vulkan` | a libplacebo Vulkan context (`hwdec/hwdec_vulkan.c:62`) | never | never |
+
+### What `hwdec=auto-safe` does with that
+
+- `hwdec` is a string list in both tags (`video/decode/vd_lavc.c:156`;
+  v0.37.0 `:125`), tried entry by entry (`:514-516`), and "Special values can
+  be mixed with api names" (`DOCS/man/options.rst:1412`). So
+  `auto-safe,auto-copy-safe` or `nvdec,d3d11va-copy,auto-safe` would parse —
+  but nothing below needs them.
+- All decoders are sorted with **every direct decoder before every `-copy`
+  one**, then by the autoprobe table (`vd_lavc.c:294-316`, the comment at
+  `:305`: "List non-copying entries first, so --hwdec=auto takes them").
+- `auto-safe` (and `auto`, `yes`) only skips entries without the whitelist
+  flag (`:519-524`, `:567`); it does **not** skip `-copy` entries. Only the
+  `auto-copy*` values skip direct ones (`:526-528`, `:582-585`).
+- A direct decoder asks the VO's loaded interops for a device and is
+  skipped when none provides one (`:463-500`, "Could not create device" at
+  `:587-592`); a `-copy` decoder creates its own device instead — for
+  `d3d11va-copy` a stand-alone `D3D11CreateDevice` on the default adapter
+  (`video/d3d.c:183-195`).
+- The whitelist (`vd_lavc.c:272-292`) has `d3d11va`, `nvdec`, `vaapi`,
+  `videotoolbox`, `drm` and, among copies, `d3d11va-copy`, `dxva2-copy`,
+  `nvdec-copy` and others. `dxva2` is never whitelisted. `vulkan` and
+  `vulkan-copy` were whitelisted in v0.40.0 and are not in v0.42.0; v0.37.0
+  had no Vulkan entries.
+- A decoder that fails later (the VO cannot map its frames) is skipped and
+  the **next** one in the same list tried (`player/video.c` →
+  `VDCTRL_FORCE_HWDEC_FALLBACK` → `force_fallback`, `vd_lavc.c:683-693`,
+  attempted names kept in `attempted_hwdecs`); only an exhausted list ends
+  in software.
+- New in v0.42.0: a per-vendor driver blocklist can refuse `d3d11va` for one
+  codec (`video/d3d.c:102-141`, `vd_lavc.c:594-603`); the cascade then goes on.
+
+So, per vendor, in the main window (`vo=libmpv`, render API) [H from source,
+U on hardware — no Windows GPU has run it]:
+
+| GPU | WGL (the default) | ANGLE (`CHEWVY_GL=angle`) |
+| --- | --- | --- |
+| NVIDIA | `nvdec`, zero-copy (CUDA-GL) | `d3d11va`, zero-copy |
+| AMD, Intel | `d3d11va-copy` (hardware decode, frames copied through system memory) | `d3d11va`, zero-copy |
+| hybrid laptop, window on the integrated GPU | `d3d11va-copy` (`cuGLGetDevices` finds no CUDA device behind the context) | `d3d11va`, zero-copy |
+| no D3D11 video decoder for the codec | software | software |
+
+**Conclusion:** the premise "`auto-safe` on AMD/Intel under WGL falls to
+software" does not hold for any mpv this app accepts. Auto already keeps
+hardware decoding on every vendor, so the Decoding settings keep their values
+(`auto-safe`, `auto-copy-safe`, `no`); `crates/plex-app/src/player/options.rs`
+carries the citations. A hand-written list (`nvdec,d3d11va-copy`) would only
+lose ANGLE's zero-copy path and whatever mpv whitelists later. The cost that
+remains under WGL on AMD/Intel is the copy itself: one frame's worth of
+system-memory traffic per frame, more CPU at 4K.
+
+### The HDR window on Windows: `gpu-api=d3d11`
+
+`vo=gpu-next` tries GPU contexts in the order of `video/out/gpu/context.c:78-136`,
+D3D11 first on Windows (`:80-82`) — but the manual says the default "is subject
+to change, and must not be relied upon. If a certain GPU API needs to be used,
+it must be explicitly specified." (`options.rst:7336-7338`). The HDR window
+needs D3D11 specifically:
+
+- HDR output: `--target-colorspace-hint` "is supported on Wayland, D3D11 and
+  winvk contexts" (`options.rst:7410-7411`).
+- `d3d11va` zero-copy under gpu-next: the `d3d11va` interop needs a D3D11
+  renderer (`d3d11/hwdec_d3d11va.c:111`), and gpu-next wraps its textures for
+  libplacebo (`vo_gpu_next.c:775-778`, on the device of
+  `gpu_next/context.c:64-75`). Under Vulkan an AMD/Intel card would fall back
+  to a copy or to Vulkan Video.
+
+So on Windows the HDR window sets `gpu-api=d3d11`
+(`crates/plex-app/src/player/hdr.rs`). One value, not a list: v0.37.0's
+`gpu-api` is a single validated string (`context.c:269-270` there), and
+`d3d11` is one of its accepted types (`:136-147`). Without a D3D11 GPU the
+window does not open — mpv's own auto probing would have tried Vulkan next;
+D3D11 is part of every Windows 10/11 install, with WARP as mpv's software
+fallback (`--d3d11-warp`).
+
+### The experimental ANGLE context (`CHEWVY_GL=angle`)
+
+What it does (`crates/plex-app/src/shell/host/angle.rs`,
+`crates/plex-app/src/shell/host.rs`, compiled into the Windows build only):
+
+1. `CHEWVY_GL=angle` asks for it; unset, empty, `native` or `wgl` keep WGL;
+   any other value is logged and ignored.
+2. It is tried only when **both** `libEGL.dll` and `libGLESv2.dll` sit next
+   to `chewvy.exe`; otherwise the log says which is missing and WGL is used.
+   This matters: glutin loads `libEGL.dll` with `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`
+   (app directory, System32; `glutin-0.32.3/src/lib_loading.rs:28-30`) and,
+   failing that, `atioglxx.dll` (`glutin-0.32.3/src/api/egl/mod.rs:36`) —
+   AMD's driver EGL, which is not ANGLE.
+3. The window is built with EGL preferred; glutin itself drops to WGL when
+   ANGLE's display cannot be created (`glutin-0.32.3/src/display.rs:239-245`).
+   On ANGLE's display the context is OpenGL ES 3.0 (robust first) — ANGLE has
+   no desktop GL, and mpv's `d3d11-egl` uses the ES 3 extension set
+   (`hwdec_d3d11egl.c:140-143`). Any failure there rebuilds the window on WGL.
+4. The log says whether ANGLE's display has the two extensions mpv's
+   `d3d11-egl` needs; without them mpv decodes with `d3d11va-copy`.
+5. mpv finds ANGLE by itself: `LoadLibraryW(L"LIBEGL.DLL")`
+   (`angle_dynamic.c:24`) returns the module glutin already loaded under that
+   name, and `d3d11-egl` reads ANGLE's D3D11 device from the current display
+   (`hwdec_d3d11egl.c:150-160`).
+
+Unverified [U]: that the app's egui painter, the glass blur and mpv's GLES
+renderer all draw correctly on ANGLE; that ANGLE's D3D11 device and mpv's
+decoder agree on a real GPU; frame pacing and present behaviour on ANGLE's
+swap chain; GPU-reset (TDR) handling through ANGLE's robustness extension.
+
+**Getting ANGLE (not packaged).** Two DLLs, placed next to `chewvy.exe`:
+`libEGL.dll` and `libGLESv2.dll`, built from ANGLE
+(<https://chromium.googlesource.com/angle/angle>, BSD-3-Clause; its
+third-party code carries its own permissive licences, listed in the ANGLE
+tree). Practical sources: an ANGLE build of your own (`gn`/`ninja`, D3D11
+back end), or the same two files shipped beside a Chromium-based browser or
+Electron app of the same architecture (their licence notices travel with
+them). ANGLE's D3D11 back end compiles shaders with `d3dcompiler_47.dll`,
+which Windows 10 and 11 have in System32. Shipping them would need the
+BSD-3-Clause notice in the package's licence file and an entry in
+`docs/DEPENDENCIES.md`.
 
 ## Sources (all accessed 2026-11-10)
 
