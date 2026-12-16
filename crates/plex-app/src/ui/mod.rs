@@ -34,6 +34,10 @@ pub(crate) mod overlay;
 /// The sign-in and start-up screens (glass card, orbit, pairing code).
 pub(crate) mod splash;
 
+/// Directional (D-pad, arrow-key) navigation: the focus engine a ten-foot
+/// layout is driven by.
+pub(crate) mod tenfoot;
+
 /// The 220px navigation rail: Home, every library section, Search, Settings.
 pub(crate) mod rail;
 
