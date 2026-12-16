@@ -8,6 +8,14 @@ All notable changes to Chewvy are recorded here. The format follows
 
 ### Fixed
 
+- Windows: a PC without the Vulkan runtime (a virtual machine, a Remote
+  Desktop session, an old integrated GPU) no longer fails to start with only
+  the Windows loader's "vulkan-1.dll was not found". `libmpv-2.dll` is now
+  loaded at run time, from Chewvy's own folder and System32 only (never the
+  current directory or `PATH`), and when it cannot be Chewvy says why in its
+  own dialog, naming the missing driver component and the Windows error, and
+  exits. This also covers silent in-app updates, which skip the installer's
+  Vulkan check. The libmpv client API is checked at start on every platform.
 - Playback no longer freezes the window while mpv is busy (a network stall, a
   seek, a decoder or audio device starting): the player's state is observed
   and its controls are sent without waiting. A minimised window no longer

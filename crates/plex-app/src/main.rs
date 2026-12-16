@@ -459,6 +459,40 @@ fn run_window_host(frames: u32) -> Result<u32, String> {
     Ok(presented)
 }
 
+/// Load libmpv before any window opens (`plex_player::load`).
+///
+/// On Windows libmpv is loaded at run time, so a missing `libmpv-2.dll` or a
+/// missing dependency of it (`vulkan-1.dll`, which only a graphics driver
+/// installs: VMs, Remote Desktop sessions and old integrated GPUs lack it)
+/// lands here instead of in the Windows loader's own error box before `main`.
+/// The dialog names the likely cause and carries the system's error text; the
+/// silent in-app update path depends on it, since it skips the installer's
+/// Vulkan check. Returns `false` when the app must not start.
+fn preflight_player() -> bool {
+    match plex_player::load() {
+        Ok(api) => {
+            log::info!(
+                "libmpv: {} (client API {})",
+                api.library(),
+                api.client_api()
+            );
+            if api.below_supported() {
+                log::warn!(
+                    "libmpv client API {} is older than the {} this build is made for; \
+                     options added since may be refused",
+                    api.client_api(),
+                    plex_player::api::SUPPORTED_CLIENT_API
+                );
+            }
+            true
+        }
+        Err(err) => {
+            plex_app::gl::support::report_graphics_failure(&err.user_message());
+            false
+        }
+    }
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if !argv.is_empty() {
@@ -478,6 +512,10 @@ fn main() {
         dialog: app,
     });
     if app {
+        if !preflight_player() {
+            plex_app::diag::flush();
+            std::process::exit(1);
+        }
         // Off the start path: on Windows it may wait on files the previous
         // process still has mapped. An install waits for it (update::tidy).
         plex_app::update::tidy();
