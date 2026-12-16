@@ -10,6 +10,33 @@ use serde::{Deserialize, Serialize};
 use super::hdr::Output;
 use super::prefs::Sticky;
 
+/// The operating system an option list is built for. A parameter rather than
+/// `cfg!` at each use, so the Windows list is tested on every platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    /// Windows.
+    Windows,
+    /// Linux.
+    Linux,
+    /// macOS.
+    MacOs,
+    /// Anything else.
+    Other,
+}
+
+impl Platform {
+    /// The platform this build runs on.
+    pub const CURRENT: Self = if cfg!(windows) {
+        Self::Windows
+    } else if cfg!(target_os = "linux") {
+        Self::Linux
+    } else if cfg!(target_os = "macos") {
+        Self::MacOs
+    } else {
+        Self::Other
+    };
+}
+
 /// Where video is decoded (mpv `hwdec`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,9 +87,24 @@ impl Decoding {
         }
     }
 
-    /// The `hwdec` value. The `-safe` cascades only try decoders mpv knows to
-    /// work and fall back to software on their own; `auto-copy-safe` has been
-    /// in mpv since 0.37, so every libmpv this app accepts knows it.
+    /// The `hwdec` value, the same on every platform. The `-safe` cascades
+    /// only try decoders mpv knows to work and fall back to software on their
+    /// own; `auto-copy-safe` has been in mpv since 0.37, so every libmpv this
+    /// app accepts knows it.
+    ///
+    /// `auto-safe` already keeps the copy-back decoders after the zero-copy
+    /// ones, so Auto stays on the graphics card on every Windows vendor
+    /// without naming them (read in mpv v0.42.0, the bundled build, and
+    /// v0.37.0, the oldest accepted; docs/HARDWARE_DECODE.md section g):
+    /// mpv sorts every direct decoder before every `-copy` one
+    /// (`video/decode/vd_lavc.c:305-307`), `auto-safe` filters by the
+    /// whitelist only and not by copying (`:519-524`, `:567`), and a direct
+    /// decoder whose interop the GL context lacks fails to get a device and is
+    /// skipped (`:463-500`, `:587-592`). Under the window's WGL context that
+    /// leaves NVIDIA on zero-copy `nvdec` (CUDA-GL) and AMD and Intel on
+    /// `d3d11va-copy` (whitelisted, `:282`); under ANGLE `d3d11va` itself
+    /// works. A hand-written list such as `nvdec,d3d11va-copy` would only
+    /// lose that ANGLE path and the decoders mpv adds later.
     #[must_use]
     pub fn hwdec(self) -> &'static str {
         match self {
