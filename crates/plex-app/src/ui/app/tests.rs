@@ -353,3 +353,51 @@ fn results_are_headed_by_the_query_they_answer() {
     );
     assert!(!texts.iter().any(|t| t.contains("dune 2")), "{texts:?}");
 }
+
+/// Run alone with CHEWVY_TEST_VIDEO pointing at a local clip. Move the
+/// window and click X while it plays, or use the PLEX_APP_DRIVE driver.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "requires a display, local video and a window close event"]
+fn close_during_playback() -> Result<(), Box<dyn std::error::Error>> {
+    let (cmd, commands) = mpsc::channel();
+    let (_tx, events) = mpsc::channel();
+    let mut ui = Ui::new(cmd, events);
+    ui.settings.hardware_decoding = false;
+    ui.pending_play = Some(Box::new(PlayRequest {
+        source: std::env::var("CHEWVY_TEST_VIDEO")?,
+        header: plex_core::secret::SecretString::new("X-Test: local"),
+        rating_key: "local".into(),
+        title: "Playback close test".into(),
+        subtitle: None,
+        start: None,
+        markers: vec![],
+        chapters: vec![],
+        next: None,
+        media: Default::default(),
+        quality: 0,
+        session: Some("test-session".into()),
+        duration: None,
+        origin: 0.0,
+        title_key: "local".into(),
+        sidecars: vec![],
+        fell_back: false,
+    }));
+    crate::shell::host::run_window_ui(Box::new(ui))?;
+    assert!(!player::is_active());
+    let mut stopped = 0;
+    let mut progressed = false;
+    for command in commands.try_iter() {
+        match command {
+            Cmd::JellyfinProgress { time_ms, .. } if time_ms > 0 => progressed = true,
+            Cmd::StopStream(session) => {
+                assert!(progressed, "video must advance before shutdown");
+                assert_eq!(session.as_deref(), Some("test-session"));
+                stopped += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(stopped, 1);
+    Ok(())
+}

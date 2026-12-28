@@ -545,3 +545,17 @@ fn a_background_the_cache_frees_takes_its_dims_with_it() {
         ["second-background"]
     );
 }
+
+#[test]
+fn shutting_down_does_not_drain_pending_downloads() {
+    let shared = Shared::new(None);
+    lock(&shared.queue).push_back(Job {
+        key: "pending".into(),
+        path: request_path(THUMB),
+        gen: 0,
+        size: TEST_SIZE,
+        background: false,
+    });
+    shared.closed.store(true, Ordering::SeqCst);
+    assert!(next_job(&shared).is_none());
+}

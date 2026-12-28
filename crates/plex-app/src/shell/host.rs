@@ -479,6 +479,59 @@ impl HostProgress {
 /// The app UI drawn into the window each frame.
 pub type AppUi<'a> = Box<dyn FnMut(&mut egui::Ui) + 'a>;
 
+/// The host calls close while the window's GL context is still current.
+pub(crate) trait WindowUi {
+    fn draw(&mut self, root: &mut egui::Ui);
+    fn close(&mut self);
+}
+
+impl WindowUi for AppUi<'_> {
+    fn draw(&mut self, root: &mut egui::Ui) {
+        self(root);
+    }
+
+    fn close(&mut self) {
+        crate::player::stop();
+    }
+}
+
+// egui-winit requests a repaint for every WM_WINDOWPOSCHANGED. Moving the
+// existing surface changes no pixels. Resizes, DPI changes, exposure and
+// video frames still request their own redraws.
+fn needs_redraw(event: &winit::event::WindowEvent, repaint: bool) -> bool {
+    repaint && !matches!(event, winit::event::WindowEvent::Moved(_))
+}
+
+// Windows runs a modal move loop on the GL thread. Even unrelated paints
+// (video or animation) can block it in SwapBuffers. Let the compositor move
+// the last frame and resume as soon as the mouse is released or rests.
+// A deadline also covers keyboard moves and lost mouse-up events.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MoveRedraw {
+    resume: Option<std::time::Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl MoveRedraw {
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(64);
+
+    fn observe(&mut self, event: &winit::event::WindowEvent, now: std::time::Instant) {
+        use winit::event::WindowEvent;
+        self.resume = match event {
+            WindowEvent::Moved(_) => Some(now + Self::QUIET),
+            WindowEvent::RedrawRequested if self.resume.is_some_and(|at| at > now) => self.resume,
+            WindowEvent::RedrawRequested
+            | WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Focused(_) => None,
+            _ => self.resume,
+        };
+    }
+}
+
 /// How long a frame the app asked for may stay undrawn before its UI is run
 /// without one.
 const UNDRAWN_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
@@ -488,6 +541,8 @@ struct HostApp<'a> {
     gl_window: Option<GlutinWindowContext>,
     gl: Option<Arc<glow::Context>>,
     egui_glow: Option<egui_glow::EguiGlow>,
+    #[cfg(windows)]
+    moving: MoveRedraw,
     repaint_delay: std::time::Duration,
     /// When the frame egui last asked for is due, until one has been run.
     repaint_due: Option<std::time::Instant>,
@@ -514,7 +569,7 @@ struct HostApp<'a> {
     #[cfg(target_os = "linux")]
     final_video_report: Option<VideoRunReport>,
     /// The app UI drawn each frame in label mode; `None` keeps the smoke label.
-    ui: Option<AppUi<'a>>,
+    ui: Option<Box<dyn WindowUi + 'a>>,
     /// Audit driver, only when `PLEX_APP_DRIVE` is set.
     driver: Option<super::drive::Driver>,
 }
@@ -567,6 +622,8 @@ impl<'a> HostApp<'a> {
             gl_window: None,
             gl: None,
             egui_glow: None,
+            #[cfg(windows)]
+            moving: MoveRedraw::default(),
             repaint_delay: std::time::Duration::MAX,
             repaint_due: None,
             clear_color: [0.1, 0.1, 0.1],
@@ -642,8 +699,8 @@ impl<'a> HostApp<'a> {
         egui_winit::update_viewport_info(info, &ctx, window, false);
         let app_ui = &mut self.ui;
         egui_glow.run(window, |ui| {
-            if let Some(draw) = app_ui.as_mut() {
-                draw(ui);
+            if let Some(app) = app_ui.as_mut() {
+                app.draw(ui);
             } else {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.heading("Chewvy window host");
@@ -659,6 +716,19 @@ impl<'a> HostApp<'a> {
     fn redraw(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         if !self.run_ui(true) {
             event_loop.exit();
+            return;
+        }
+        // StartDrag posts a message. Return to the Windows message loop
+        // immediately instead of waiting for another video frame to swap.
+        #[cfg(windows)]
+        if self
+            .egui_glow
+            .as_ref()
+            .is_some_and(|egui| crate::ui::chrome::started_move(&egui.egui_ctx))
+        {
+            let at = std::time::Instant::now() + MoveRedraw::QUIET;
+            self.moving.resume = Some(at);
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(at));
             return;
         }
         let Some(gl_window) = self.gl_window.as_mut() else {
@@ -707,7 +777,6 @@ impl<'a> HostApp<'a> {
                 event_loop.exit();
                 return;
             }
-            gl_window.window().set_visible(true);
         }
 
         self.frames_painted = self.progress.present();
@@ -1048,6 +1117,15 @@ impl winit::application::ApplicationHandler<UserEvent> for HostApp<'_> {
             return;
         }
 
+        #[cfg(windows)]
+        if self.ui.is_some() && self.frames_painted > 0 {
+            self.moving.observe(&event, std::time::Instant::now());
+            if let (WindowEvent::RedrawRequested, Some(at)) = (&event, self.moving.resume) {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(at));
+                return;
+            }
+        }
+
         if matches!(event, WindowEvent::RedrawRequested) {
             // The two modes of this one host: the label-only frame, or the
             // video frame (player render -> egui -> this window's buffer).
@@ -1082,7 +1160,7 @@ impl winit::application::ApplicationHandler<UserEvent> for HostApp<'_> {
             (self.gl_window.as_mut(), self.egui_glow.as_mut())
         {
             let event_response = egui_glow.on_window_event(gl_window.window(), &event);
-            if event_response.repaint {
+            if needs_redraw(&event, event_response.repaint) {
                 gl_window.window().request_redraw();
             }
         }
@@ -1156,6 +1234,11 @@ impl winit::application::ApplicationHandler<UserEvent> for HostApp<'_> {
     /// objects, and is idempotent), then the `glow` loader, then unbind the
     /// context, then EGL surface -> context -> display -> winit window.
     fn exiting(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop) {
+        // Both the title-bar X and native close reach this point. Never
+        // leave the embedded renderer to thread-local destruction after GL.
+        if let Some(mut ui) = self.ui.take() {
+            ui.close();
+        }
         // Video mode first, in the order the objects need their context current:
         // drop the pump's window sink (painter -> composite FBO -> glutin
         // surface/context, see [`WindowFrameSink::teardown`]) while the **window**
@@ -1803,7 +1886,17 @@ pub fn swap_interval_label(interval: glutin::surface::SwapInterval) -> &'static 
 ///
 /// When the event loop or the window/GL context cannot be created.
 pub fn run_host_ui(ui: AppUi<'_>) -> Result<(), Box<dyn Error>> {
-    let event_loop = winit::event_loop::EventLoop::<UserEvent>::with_user_event()
+    run_window_ui(Box::new(ui))
+}
+
+pub(crate) fn run_window_ui(ui: Box<dyn WindowUi + '_>) -> Result<(), Box<dyn Error>> {
+    let mut builder = winit::event_loop::EventLoop::<UserEvent>::with_user_event();
+    // The playback close test runs on a Rust test harness thread.
+    #[cfg(all(test, target_os = "linux"))]
+    winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+    #[cfg(all(test, windows))]
+    winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(&mut builder, true);
+    let event_loop = builder
         .build()
         .map_err(|err| format!("winit EventLoop::build: {err}"))?;
     let progress = Arc::new(HostProgress::new(None, 0));
@@ -1902,6 +1995,39 @@ mod tests {
         swap_interval_label, swap_interval_policy, watchdog_ms, HostProgress,
         HOST_SMOKE_WATCHDOG_MS, HOST_WATCHDOG_MAX_MS,
     };
+
+    #[test]
+    fn a_move_defers_paint_until_rest_but_never_defers_a_resize() {
+        use winit::event::WindowEvent;
+        let mut moving = super::MoveRedraw::default();
+        let now = std::time::Instant::now();
+        let moved = WindowEvent::Moved((20, 10).into());
+        moving.observe(&moved, now);
+        moving.observe(&WindowEvent::RedrawRequested, now);
+        assert!(moving.resume.is_some());
+        moving.observe(
+            &WindowEvent::RedrawRequested,
+            now + std::time::Duration::from_secs(1),
+        );
+        assert!(moving.resume.is_none());
+        moving.observe(&moved, now);
+        moving.observe(&WindowEvent::Resized((1280, 720).into()), now);
+        assert!(moving.resume.is_none());
+    }
+
+    #[test]
+    fn moving_the_surface_does_not_schedule_a_swap() {
+        use winit::event::WindowEvent;
+        assert!(!super::needs_redraw(
+            &WindowEvent::Moved((100, 50).into()),
+            true
+        ));
+        assert!(super::needs_redraw(
+            &WindowEvent::Resized((1280, 720).into()),
+            true
+        ));
+        assert!(!super::needs_redraw(&WindowEvent::Focused(true), false));
+    }
 
     #[test]
     fn progress_reports_only_presented_frames_and_one_claim() {

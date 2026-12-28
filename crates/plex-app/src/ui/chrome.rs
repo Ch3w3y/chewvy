@@ -44,6 +44,15 @@ pub fn take_quit() -> bool {
     QUIT.swap(false, Ordering::Relaxed)
 }
 
+fn drag_id() -> Id {
+    Id::new("chrome-drag")
+}
+
+#[cfg(windows)]
+pub(crate) fn started_move(ctx: &egui::Context) -> bool {
+    ctx.drag_started_id() == Some(drag_id())
+}
+
 /// Register the drag strip and the resize edges under everything drawn later.
 pub fn behind(root: &mut egui::Ui) {
     if DECORATED {
@@ -56,7 +65,7 @@ pub fn behind(root: &mut egui::Ui) {
     let strip = Rect::from_min_size(screen.min, vec2(screen.width(), DRAG_STRIP));
     // The strip and the edges are the window's frame, not controls: the
     // keyboard's Tab never stops on them.
-    let drag = root.interact(strip, Id::new("chrome-drag"), Sense::CLICK | Sense::DRAG);
+    let drag = root.interact(strip, drag_id(), Sense::CLICK | Sense::DRAG);
     if drag.drag_started() {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }

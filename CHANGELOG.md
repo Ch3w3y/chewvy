@@ -6,6 +6,17 @@ All notable changes to Chewvy are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+### Fixed
+
+- Dragging the window no longer triggers a full redraw for every change of
+  position. On Windows the last frame moves with the window during a drag.
+  Video catches up when you stop moving or release the mouse.
+- Closing Chewvy during playback now stops the player before releasing the
+  graphics context and queues the final playback report. Pending artwork
+  downloads no longer delay closing the window.
+
 ## [0.4.0] - 2026-11-15
 
 ### Added

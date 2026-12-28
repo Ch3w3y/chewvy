@@ -17,7 +17,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, Context, Response, Sense, TextureOptions, Ui, Vec2};
@@ -235,7 +234,6 @@ pub struct Artwork {
     failed: HashMap<String, Failure>,
     /// First cooldown for a failed key; tests shorten it to exercise the retry.
     retry_base: Duration,
-    workers: Vec<JoinHandle<()>>,
     /// Physical pixels per point, read each frame in [`Artwork::drain`].
     scale: f32,
     /// The dims of each background texture, by its key.
@@ -254,16 +252,15 @@ impl Artwork {
     pub fn with_cache(cache_dir: Option<PathBuf>, cap: usize) -> Self {
         let (done_tx, done) = channel();
         let shared = Arc::new(Shared::new(cache_dir));
-        let workers = (0..WORKERS)
-            .filter_map(|index| {
-                let shared = Arc::clone(&shared);
-                let done_tx = done_tx.clone();
-                std::thread::Builder::new()
-                    .name(format!("plex-art-{index}"))
-                    .spawn(move || worker(&shared, &done_tx))
-                    .ok()
-            })
-            .collect();
+        // Workers own only shared data. A blocked HTTP request must never
+        // hold the window open while the artwork cache is being dropped.
+        for index in 0..WORKERS {
+            let shared = Arc::clone(&shared);
+            let done_tx = done_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("plex-art-{index}"))
+                .spawn(move || worker(&shared, &done_tx));
+        }
         Self {
             shared,
             done,
@@ -273,7 +270,6 @@ impl Artwork {
             failed: HashMap::new(),
             scale: 1.0,
             retry_base: RETRY_BASE,
-            workers,
             backdrops: HashMap::new(),
         }
     }
@@ -470,10 +466,8 @@ impl Default for Artwork {
 impl Drop for Artwork {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
+        lock(&self.shared.queue).clear();
         self.shared.queued.notify_all();
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -495,7 +489,9 @@ fn worker(shared: &Shared, done: &Sender<Outcome>) {
         }
         let client = lock(&shared.client).clone();
         let outcome = fetch(shared, client.as_ref(), &job);
-        let _ = done.send(outcome);
+        if shared.closed.load(Ordering::SeqCst) || done.send(outcome).is_err() {
+            return;
+        }
         crate::watch::wake();
     }
 }
@@ -503,11 +499,11 @@ fn worker(shared: &Shared, done: &Sender<Outcome>) {
 fn next_job(shared: &Shared) -> Option<Job> {
     let mut queue = lock(&shared.queue);
     loop {
-        if let Some(job) = queue.pop_front() {
-            return Some(job);
-        }
         if shared.closed.load(Ordering::SeqCst) {
             return None;
+        }
+        if let Some(job) = queue.pop_front() {
+            return Some(job);
         }
         let (guard, _waited) = shared
             .queued

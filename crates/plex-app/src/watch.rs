@@ -27,7 +27,7 @@ use crate::player::quality::Mode;
 use crate::player::{self, request};
 use crate::player::{NextUp, PlayRequest};
 use crate::shell::connect;
-use crate::shell::host::run_host_ui;
+use crate::shell::host::run_window_ui;
 use crate::shell::live::LiveClient;
 use crate::shell::resources::CacheKey;
 use crate::source::{self, Library, Origin};
@@ -407,8 +407,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             worker(&cmd_rx, &worker_ev, &self_cmd)
         })?;
     let quit = cmd_tx.clone();
-    let mut ui = app::Ui::new(cmd_tx, ev_rx);
-    let shown = run_host_ui(Box::new(move |root| ui.draw(root)));
+    let shown = run_window_ui(Box::new(app::Ui::new(cmd_tx, ev_rx)));
     // The window is gone: an update the user restarted for opens now, while
     // this process finishes closing.
     crate::update::relaunch();

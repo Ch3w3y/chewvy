@@ -158,6 +158,18 @@ pub struct Ui {
     backgrounds: background::Backgrounds,
 }
 
+impl crate::shell::host::WindowUi for Ui {
+    fn draw(&mut self, root: &mut egui::Ui) {
+        Ui::draw(self, root);
+    }
+
+    fn close(&mut self) {
+        if player::is_active() {
+            self.end_playback();
+        }
+    }
+}
+
 impl Ui {
     pub(crate) fn new(cmd: Sender<Cmd>, ev: Receiver<Ev>) -> Self {
         Self {
