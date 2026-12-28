@@ -42,11 +42,11 @@ jobs:
         with:
           ref: ${{ env.TAG }}
       - name: Install Homebrew dependencies
-        run: brew install mpv pkgconf dylibbundler librsvg
+        run: brew install mpv libarchive pkgconf dylibbundler librsvg
       - name: Point pkg-config at Homebrew
         run: |
           prefix=$(brew --prefix)
-          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig:$prefix/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$prefix/opt/libarchive/lib/pkgconfig:$prefix/lib/pkgconfig:$prefix/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - name: Install Rust
         # rust-toolchain.toml names the version.
         run: rustup show active-toolchain || rustup toolchain install

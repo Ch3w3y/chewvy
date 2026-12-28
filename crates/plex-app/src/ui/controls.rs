@@ -44,6 +44,25 @@ const PAD_X: f32 = 18.0;
 const WIDE: f32 = 420.0;
 /// The focus ring's width, and how far outside the control it is drawn.
 pub const RING: [f32; 2] = [2.0, 2.0];
+/// The same in a ten-foot layout, where the ring has to be found from
+/// across a room: half as wide again as the desk ring once that layout's
+/// zoom is applied, and standing further off the control.
+pub const FAR_RING: [f32; 2] = [3.0, 3.0];
+/// The width of the dark line a ten-foot ring is backed with, and its
+/// strength: the ring's own colour is light, and a light ring on a bright
+/// poster is not a ring.
+const RING_BACKING: (f32, u8) = (2.0, 170);
+
+/// The focus ring's width and its distance from the control at this
+/// window's density.
+#[must_use]
+pub fn ring_measure(ctx: &egui::Context) -> [f32; 2] {
+    if crate::ui::tenfoot::active(ctx) {
+        FAR_RING
+    } else {
+        RING
+    }
+}
 /// The strengths of the wash a secondary button is filled with: at rest,
 /// pointed at and pressed, and of its rim.
 const SECONDARY: [u8; 4] = [31, 52, 20, 40];
@@ -79,18 +98,32 @@ impl Look {
 /// `rect`, following its corners, in the theme's focus colour.
 pub fn focus_ring(painter: &Painter, rect: Rect, radius: f32) {
     ringed(painter.ctx());
-    let [width, gap] = RING;
+    let [width, gap] = ring_measure(painter.ctx());
     let outer = rect.expand(gap);
+    let corner = CornerRadius::same((radius + gap).clamp(0.0, 255.0) as u8);
+    if crate::ui::tenfoot::active(painter.ctx()) {
+        let (backing, strength) = RING_BACKING;
+        painter.rect_stroke(
+            outer.expand(width),
+            CornerRadius::same((radius + gap + width).clamp(0.0, 255.0) as u8),
+            Stroke::new(backing, theme::palette().scrim(strength)),
+            egui::StrokeKind::Outside,
+        );
+    }
     painter.rect_stroke(
         outer,
-        CornerRadius::same((radius + gap).clamp(0.0, 255.0) as u8),
+        corner,
         Stroke::new(width, theme::palette().focus),
         egui::StrokeKind::Outside,
     );
 }
 
 /// [`focus_ring`] round `rect` while `response` holds the keyboard focus.
+///
+/// Every focusable control calls this each frame, focused or not, which is
+/// also how the directional navigation learns where the controls are.
 pub fn ring_when_focused(painter: &Painter, response: &Response, rect: Rect, radius: f32) {
+    crate::ui::tenfoot::register(response, rect, painter.clip_rect());
     if response.has_focus() {
         focus_ring(painter, rect, radius);
     }
@@ -98,9 +131,22 @@ pub fn ring_when_focused(painter: &Painter, response: &Response, rect: Rect, rad
 
 /// [`focus_ring`] round a round control centred on `center`.
 pub fn round_ring_when_focused(painter: &Painter, response: &Response, center: egui::Pos2, r: f32) {
+    crate::ui::tenfoot::register(
+        response,
+        Rect::from_center_size(center, vec2(2.0 * r, 2.0 * r)),
+        painter.clip_rect(),
+    );
     if response.has_focus() {
         ringed(painter.ctx());
-        let [width, gap] = RING;
+        let [width, gap] = ring_measure(painter.ctx());
+        if crate::ui::tenfoot::active(painter.ctx()) {
+            let (backing, strength) = RING_BACKING;
+            painter.circle_stroke(
+                center,
+                r + gap + width + backing * 0.5,
+                Stroke::new(backing, theme::palette().scrim(strength)),
+            );
+        }
         painter.circle_stroke(
             center,
             r + gap + width * 0.5,
@@ -142,7 +188,9 @@ pub fn ring_the_rest(ctx: &egui::Context) {
         egui::Order::Foreground,
         egui::Id::new("focus-ring"),
     ));
-    let painter = painter.with_clip_rect(response.interact_rect.expand(RING[0] + RING[1]));
+    let [width, gap] = ring_measure(ctx);
+    let painter =
+        painter.with_clip_rect(response.interact_rect.expand(width + gap + RING_BACKING.0));
     focus_ring(&painter, response.rect, f32::from(theme::CARD_RADIUS_U8));
 }
 
@@ -164,6 +212,7 @@ pub struct Button<'a> {
     label: &'a str,
     wide: bool,
     hint: Option<&'a str>,
+    over_art: bool,
 }
 
 impl<'a> Button<'a> {
@@ -174,6 +223,7 @@ impl<'a> Button<'a> {
             label,
             wide: false,
             hint: None,
+            over_art: false,
         }
     }
 
@@ -186,6 +236,16 @@ impl<'a> Button<'a> {
     /// What a tooltip says about it.
     pub fn hint(mut self, hint: &'a str) -> Self {
         self.hint = Some(hint);
+        self
+    }
+
+    /// The button sits straight on artwork or the backdrop, with no panel
+    /// under it. A quiet button is only its label, so there it is drawn in
+    /// the ink captions over art use and over the theme's art shadows;
+    /// without this its resting grey sinks into a bright or busy picture.
+    /// The other kinds bring their own plate and are unchanged.
+    pub fn over_art(mut self) -> Self {
+        self.over_art = true;
         self
     }
 
@@ -253,12 +313,14 @@ impl<'a> Button<'a> {
                 );
                 palette.text
             }
-            Kind::Quiet if look.pressed => palette.muted,
-            Kind::Quiet if look.hovered || look.focused => palette.text,
-            Kind::Quiet => palette.secondary,
+            Kind::Quiet => quiet_ink(&palette, look, self.over_art),
         };
         let text = Rect::from_center_size(rect.center(), galley.size());
-        painter.galley(text.min, galley, ink);
+        if self.kind == Kind::Quiet && self.over_art {
+            crate::ui::legible::on_art_in(painter, text.min, galley, ink);
+        } else {
+            painter.galley(text.min, galley, ink);
+        }
         if self.kind == Kind::Quiet && look.hovered {
             let y = text.bottom() + 1.0;
             painter.line_segment(
@@ -266,9 +328,24 @@ impl<'a> Button<'a> {
                 Stroke::new(theme::HAIRLINE, ink),
             );
         }
-        if look.focused {
-            focus_ring(painter, rect, radius);
-        }
+        ring_when_focused(painter, response, rect, radius);
+    }
+}
+
+/// A quiet button's ink in `look`. Pointed at or focused it is the primary
+/// text colour; pressed it dips; at rest it is the secondary grey on a
+/// panel, and the brighter caption ink over artwork, where that grey can
+/// fall under the contrast a control's label needs.
+#[must_use]
+pub(crate) fn quiet_ink(palette: &theme::Palette, look: Look, over_art: bool) -> egui::Color32 {
+    if look.pressed {
+        palette.muted
+    } else if look.hovered || look.focused {
+        palette.text
+    } else if over_art {
+        palette.art_caption
+    } else {
+        palette.secondary
     }
 }
 
@@ -363,6 +440,12 @@ pub fn dialog<R>(
         .backdrop_color(theme::palette().scrim(150))
         .show(ctx, |ui| {
             let slot = crate::ui::glass::reserve(ui.painter());
+            // A dialog holds the arrows as it holds Tab.
+            crate::ui::tenfoot::enter(
+                ui.ctx(),
+                ("dialog", id),
+                crate::ui::tenfoot::Group::default().trapping(),
+            );
             let inner = egui::Frame::NONE
                 .inner_margin(egui::Margin::same(24))
                 .show(ui, |ui| {
@@ -370,6 +453,7 @@ pub fn dialog<R>(
                     ui.spacing_mut().item_spacing.y = 10.0;
                     add(ui)
                 });
+            crate::ui::tenfoot::leave(ui.ctx());
             crate::ui::glass::fill(
                 ui.painter(),
                 slot,

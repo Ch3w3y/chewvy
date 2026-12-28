@@ -223,6 +223,28 @@ fn sense(enabled: bool) -> Sense {
     }
 }
 
+/// Ask the next enabled [`primary`] button drawn to take the keyboard focus:
+/// the shell does this when a page was opened by a key, so Enter on a poster
+/// leaves the focus on the new page's Play or Resume rather than on nothing.
+pub fn focus_primary_next(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(focus_request_id(), true));
+}
+
+/// Withdraw a [`focus_primary_next`] request no button has taken: the page
+/// was left by other means before it drew one.
+pub fn cancel_focus_request(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<bool>(focus_request_id()));
+}
+
+fn take_focus_request(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(focus_request_id()))
+        .unwrap_or(false)
+}
+
+fn focus_request_id() -> Id {
+    Id::new("overlay-focus-primary")
+}
+
 /// The near-white play button from `origin`: the play icon, `label`, then the
 /// progress track and time left when there is a resume point.
 pub fn primary(
@@ -249,6 +271,9 @@ pub fn primary(
     width += left.as_ref().map_or(0.0, |g| gap + g.rect.width());
     let rect = Rect::from_min_size(origin, vec2(width, height));
     let response = cards::pointer(ui.interact(rect, id, sense(enabled)));
+    if enabled && take_focus_request(ui.ctx()) {
+        response.request_focus();
+    }
     let fill = if response.is_pointer_button_down_on() {
         theme::mix(palette.primary_hover, palette.shadow, 0.12)
     } else if response.hovered() {

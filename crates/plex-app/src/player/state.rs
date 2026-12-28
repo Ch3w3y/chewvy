@@ -1,9 +1,111 @@
-//! What the controls show: polled mpv state plus the server's facts about the item.
+//! What the controls show: observed mpv state plus the server's facts about the item.
 //!
-//! Parsing takes a property getter instead of a live mpv handle, so every rule
-//! here is unit-tested against plain strings.
+//! mpv pushes every property the controls read as a change event ([`Props`]),
+//! so drawing a frame never waits on mpv's core. Parsing takes a property
+//! getter instead of a live mpv handle, so every rule here is unit-tested
+//! against plain strings.
 
-use plex_player::mpv_link::FfiPlayer;
+use std::collections::BTreeMap;
+
+use plex_player::mpv_link::MpvNode;
+
+/// Properties the controls read, observed so mpv reports each change instead
+/// of being asked every frame. Structured ones (`track-list`, `video-params`,
+/// …) arrive whole and are flattened into the `name/field` paths mpv's own
+/// property strings use.
+pub const OBSERVED: &[&str] = &[
+    "time-pos",
+    "duration",
+    "pause",
+    "paused-for-cache",
+    "seeking",
+    "demuxer-cache-duration",
+    "eof-reached",
+    "volume",
+    "mute",
+    "speed",
+    "sub-delay",
+    "audio-delay",
+    "sub-scale",
+    "video-zoom",
+    "track-list",
+    "chapter-list",
+    "aid",
+    "sid",
+    "vid",
+    "video-format",
+    "video-codec",
+    "video-params",
+    "container-fps",
+    "estimated-vf-fps",
+    "hwdec-current",
+    "audio-codec-name",
+    "audio-params",
+    "video-bitrate",
+    "frame-drop-count",
+];
+
+/// The latest value of every observed property, as the text
+/// `mpv_get_property_string` would give for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Props {
+    values: BTreeMap<String, String>,
+}
+
+impl Props {
+    /// Apply one change event: `None` means the property is unavailable now.
+    ///
+    /// The old value goes first, with every `name/…` path under it, so a
+    /// shorter track list leaves no stale entries behind.
+    pub fn apply(&mut self, name: &str, value: Option<&MpvNode>) {
+        self.values.remove(name);
+        // Every key under `name/` sorts between "name/" and "name0" ('0' is
+        // the character after '/').
+        let stale: Vec<String> = self
+            .values
+            .range(format!("{name}/")..format!("{name}0"))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            self.values.remove(&key);
+        }
+        if let Some(value) = value {
+            flatten(name, value, &mut self.values);
+        }
+    }
+
+    /// The text of `name` (a property or a `name/field` path), if known.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<String> {
+        self.values.get(name).cloned()
+    }
+}
+
+/// Store `node` under `path` the way mpv's property paths address it: lists
+/// gain a `count` and numbered entries, maps their keys, flags read `yes`/`no`.
+fn flatten(path: &str, node: &MpvNode, out: &mut BTreeMap<String, String>) {
+    let text = match node {
+        MpvNode::Str(text) => text.clone(),
+        MpvNode::Flag(on) => if *on { "yes" } else { "no" }.to_owned(),
+        MpvNode::Int(n) => n.to_string(),
+        MpvNode::Double(x) => x.to_string(),
+        MpvNode::Array(items) => {
+            out.insert(format!("{path}/count"), items.len().to_string());
+            for (i, item) in items.iter().enumerate() {
+                flatten(&format!("{path}/{i}"), item, out);
+            }
+            return;
+        }
+        MpvNode::Map(entries) => {
+            for (key, value) in entries {
+                flatten(&format!("{path}/{key}"), value, out);
+            }
+            return;
+        }
+        MpvNode::Other => return,
+    };
+    out.insert(path.to_owned(), text);
+}
 
 /// Which skippable range a marker covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,9 +293,10 @@ impl VideoInfo {
 }
 
 impl Snapshot {
-    /// Re-read mpv's properties; `slow` also refreshes tracks, chapters and info.
-    pub fn refresh(&mut self, mpv: &FfiPlayer, slow: bool) {
-        self.refresh_from(&|name| mpv.get_str(name), slow);
+    /// Re-read the observed properties; `slow` also refreshes tracks, chapters
+    /// and info.
+    pub fn refresh(&mut self, props: &Props, slow: bool) {
+        self.refresh_from(&|name| props.get(name), slow);
     }
 
     /// [`Snapshot::refresh`] over any property getter (unit-testable).

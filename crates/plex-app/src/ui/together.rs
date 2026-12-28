@@ -106,9 +106,17 @@ pub(crate) fn panel(ctx: &egui::Context, anchor: Rect, view: &PanelView<'_>) -> 
                     // An area offers only last frame's size; the list may
                     // have grown since.
                     ui.set_max_height(room);
+                    // The panel holds the arrows while it is open, as a
+                    // menu does; Escape gives the focus back to the button.
+                    crate::ui::tenfoot::enter(
+                        ui.ctx(),
+                        "watch-together",
+                        crate::ui::tenfoot::Group::default().trapping(),
+                    );
                     egui::ScrollArea::vertical()
                         .max_height(room)
                         .show(ui, |ui| choice = contents(ui, view));
+                    crate::ui::tenfoot::leave(ui.ctx());
                 });
         });
     if last != Some(shown.response.rect) {

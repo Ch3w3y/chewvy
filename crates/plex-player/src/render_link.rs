@@ -68,6 +68,7 @@ use std::sync::Arc;
 
 use raw_window_handle::RawDisplayHandle;
 
+use crate::api::Api;
 use crate::events::PlayerError;
 use crate::ffi as mpv;
 use crate::link::PlayerLink;
@@ -401,6 +402,8 @@ struct SignalSlot {
 ///   (`render.h:634-661`).
 pub struct RenderContext {
     ctx: *mut mpv::mpv_render_context,
+    /// The libmpv table of the player this context was made from.
+    lib: &'static Api,
     /// Update-callback userdata: the slot libmpv's callback receives, so it must
     /// outlive `ctx`.
     signal: Arc<SignalSlot>,
@@ -525,6 +528,7 @@ impl RenderContext {
             data: ptr::null_mut(),
         });
 
+        let lib = player.api();
         let mut ctx: *mut mpv::mpv_render_context = ptr::null_mut();
         // SAFETY: `params` is a NUL-terminated (INVALID-terminated) array that
         // outlives the call, every `data` pointer points at a live object for
@@ -539,7 +543,11 @@ impl RenderContext {
         // outlives the render context as `render.h:235-247` requires (the
         // context is created per playing item, the window outlives every item).
         let code = unsafe {
-            mpv::mpv_render_context_create(&mut ctx, player.mpv_handle_ptr(), params.as_mut_ptr())
+            (lib.fns.mpv_render_context_create)(
+                &mut ctx,
+                player.mpv_handle_ptr(),
+                params.as_mut_ptr(),
+            )
         };
         if code != mpv::mpv_error_MPV_ERROR_SUCCESS || ctx.is_null() {
             // Nothing to free: the failure path holds no libmpv context, and the
@@ -549,6 +557,7 @@ impl RenderContext {
 
         let me = Self {
             ctx,
+            lib,
             signal,
             proc_slot,
             api,
@@ -565,7 +574,7 @@ impl RenderContext {
         // context because `signal` is a field of `Self`, which outlives every
         // other use of `ctx`. Dropping `Self` clears the callback first.
         unsafe {
-            mpv::mpv_render_context_set_update_callback(
+            (lib.fns.mpv_render_context_set_update_callback)(
                 ctx,
                 Some(Self::update_callback),
                 Arc::as_ptr(&me.signal).cast_mut().cast(),
@@ -651,7 +660,7 @@ impl RenderContext {
         // thread with the app's GL context current (typestate contract, module
         // docs), and we are not inside the update callback: the callback only
         // calls the app's `wake` closure, which schedules this call.
-        let flags = unsafe { mpv::mpv_render_context_update(self.ctx) };
+        let flags = unsafe { (self.lib.fns.mpv_render_context_update)(self.ctx) };
         Ok(RenderUpdate { flags })
     }
 
@@ -851,7 +860,8 @@ impl RenderContext {
         // verified covers `stride * height` (`render.h:412-420`) and which the
         // borrow of `target` keeps alive for the whole call; `ctx` is live; the
         // app's GL context is current on this thread (module docs).
-        let code = unsafe { mpv::mpv_render_context_render(self.ctx, params.as_mut_ptr()) };
+        let code =
+            unsafe { (self.lib.fns.mpv_render_context_render)(self.ctx, params.as_mut_ptr()) };
         if code != mpv::mpv_error_MPV_ERROR_SUCCESS {
             return Err(rejected("mpv_render_context_render", code));
         }
@@ -884,7 +894,7 @@ impl RenderContext {
         // SAFETY: `ctx` is live (`ensure_live`), `info` is a live local whose
         // pointer `param` refers to for the whole call, and the app's GL context
         // is current on this thread (module docs).
-        let code = unsafe { mpv::mpv_render_context_get_info(self.ctx, param) };
+        let code = unsafe { (self.lib.fns.mpv_render_context_get_info)(self.ctx, param) };
         if code != mpv::mpv_error_MPV_ERROR_SUCCESS {
             // "no frame info available yet" is a normal answer, not a failure.
             if code == mpv::mpv_error_MPV_ERROR_INVALID_PARAMETER {
@@ -906,7 +916,7 @@ impl RenderContext {
         self.ensure_live("report_swap")?;
         // SAFETY: `ctx` is live; render thread with the app's GL context
         // current (`render.h:68-70`).
-        unsafe { mpv::mpv_render_context_report_swap(self.ctx) };
+        unsafe { (self.lib.fns.mpv_render_context_report_swap)(self.ctx) };
         Ok(())
     }
 
@@ -941,8 +951,12 @@ impl Drop for RenderContext {
             // (the `Arc`s themselves are only released after this runs, since
             // field drops happen after `Drop::drop`).
             unsafe {
-                mpv::mpv_render_context_set_update_callback(self.ctx, None, ptr::null_mut());
-                mpv::mpv_render_context_free(self.ctx);
+                (self.lib.fns.mpv_render_context_set_update_callback)(
+                    self.ctx,
+                    None,
+                    ptr::null_mut(),
+                );
+                (self.lib.fns.mpv_render_context_free)(self.ctx);
             }
             self.ctx = ptr::null_mut();
         }

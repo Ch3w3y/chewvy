@@ -59,7 +59,7 @@ pub fn show(
     let scrolled = ui.clip_rect().top() - ui.min_rect().top();
     let art_rect = bleed::rect(window, window.top() - scrolled, ART_HEIGHT);
     let backdrop_art = backdrop(item);
-    let texture = artwork.texture(
+    let texture = artwork.hero_texture(
         backdrop_art.as_deref(),
         art_rect.width() as u32,
         art_rect.height() as u32,
@@ -92,8 +92,28 @@ pub fn show(
         );
         height = height.max(panel_origin.y - origin.y + panel_height);
     }
-    ui.allocate_exact_size(vec2(width, height + GAP), Sense::hover());
+    // The column's controls are placed at their own positions, and one of
+    // them (the background link) is laid out by a child `Ui`, which moves
+    // this one's cursor down past it. Only what is left of the head is
+    // reserved, so the head is counted once and the section under it starts
+    // one gap below, not a second head's height further down.
+    let reserved = ui.cursor().min.y - origin.y;
+    ui.allocate_exact_size(vec2(width, remaining(height, reserved)), Sense::hover());
     action
+}
+
+/// The height still to reserve under a head `height` tall when the layout has
+/// already moved `reserved` points down it: the rest of the head and the gap
+/// after it. Never negative, and a cursor that has not moved (or a broken
+/// measure) reserves the whole head.
+#[must_use]
+pub(super) fn remaining(height: f32, reserved: f32) -> f32 {
+    let reserved = if reserved.is_finite() {
+        reserved.max(0.0)
+    } else {
+        0.0
+    };
+    (height + GAP - reserved).max(0.0)
 }
 
 /// The text column from `origin`: heading, episode line, meta, summary and
@@ -179,6 +199,7 @@ fn column_block(
         let clicked = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 Button::new(Kind::Quiet, label)
+                    .over_art()
                     .hint(hint)
                     .show(ui)
                     .clicked()
@@ -225,6 +246,7 @@ fn ancestor_links(ui: &mut egui::Ui, origin: Pos2, above: &[Ancestor]) -> (f32, 
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(format!("Go to {}", ancestor.title));
         crate::ui::legible::on_art(&painter, rect.min, galley);
+        crate::ui::controls::ring_when_focused(&painter, &link, rect.expand(4.0), 6.0);
         if link.hovered() {
             painter.line_segment(
                 [rect.left_bottom(), rect.right_bottom()],
@@ -273,7 +295,25 @@ fn buttons(
         Some(start) => format!("Resume from {}", clock(start)),
         None => pill_text(page).unwrap_or_else(|| "Play".to_owned()),
     };
-    let play = overlay::primary(ui, origin, id, &label, None, !playing);
+    // One row for the arrows, and where the focus starts on the page.
+    crate::ui::tenfoot::enter(ui.ctx(), "detail-buttons", crate::ui::tenfoot::Group::row());
+    let action = button_row(ui, origin, id, &label, page, target, playing);
+    crate::ui::tenfoot::leave(ui.ctx());
+    action
+}
+
+/// The buttons of [`buttons`], left to right.
+fn button_row(
+    ui: &mut egui::Ui,
+    origin: Pos2,
+    id: egui::Id,
+    label: &str,
+    page: &Page,
+    target: Target,
+    playing: bool,
+) -> Option<Action> {
+    let play = overlay::primary(ui, origin, id, label, None, !playing);
+    crate::ui::tenfoot::default_focus(&play);
     if !playing && play.clicked() {
         return Some(Action::Play(target));
     }

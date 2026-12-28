@@ -2,9 +2,11 @@
 //! token store.
 //!
 //! The Settings screen edits these and they are written back on every change.
-//! Only the interface one is read by the browsing UI (the poster band in
-//! [`crate::ui::grid`]). Hardware decoding is read when playback starts
-//! (mpv `hwdec`); progress sync is stored only, as nothing reports progress yet.
+//! The interface ones are read by the browsing UI: the poster band in
+//! [`crate::ui::grid`], and the interface size and layout the shell applies at
+//! the top of every frame. Decoding and video quality are read when playback
+//! starts ([`crate::player::options`]); progress sync is stored only, as
+//! nothing reports progress yet.
 
 use std::path::Path;
 
@@ -12,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use plex_core::tokens::StorePaths;
 
+use crate::player::options::{Decoding, Video, VideoQuality};
 use crate::theme_art::ThemeId;
 
 /// The settings file's name under the app config dir.
@@ -40,6 +43,162 @@ impl PosterSize {
 
     /// The sizes the screen offers, in the order it draws them.
     pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+}
+
+/// How large the whole interface is drawn, as a share of the system's own
+/// scale: 100% is what the desktop asked for (125% on a laptop set to 125%
+/// draws everything at 1.25 x 1.25). It is egui's zoom factor, so text,
+/// controls and artwork requests all follow it; Ctrl + plus, Ctrl + minus and
+/// Ctrl + 0 step through the same sizes and are remembered with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InterfaceSize(u16);
+
+impl InterfaceSize {
+    /// The sizes offered, in percent. Steps of about a tenth near 100%, where
+    /// a small change is what is wanted, and wider ones above it, where the
+    /// reason is distance.
+    pub const ALL: [Self; 8] = [
+        Self(80),
+        Self(90),
+        Self(100),
+        Self(110),
+        Self(125),
+        Self(150),
+        Self(175),
+        Self(200),
+    ];
+    /// The system's own scale, unchanged.
+    pub const NORMAL: Self = Self(100);
+
+    /// The offered size nearest `percent`, so a hand-edited or out-of-range
+    /// file still starts on a size the Settings screen can show as chosen.
+    #[must_use]
+    pub fn nearest(percent: u16) -> Self {
+        Self::ALL
+            .into_iter()
+            .min_by_key(|size| size.0.abs_diff(percent))
+            .unwrap_or(Self::NORMAL)
+    }
+
+    /// The size in percent.
+    #[must_use]
+    pub fn percent(self) -> u16 {
+        self.0
+    }
+
+    /// The zoom factor this size draws at, before any ten-foot zoom.
+    #[must_use]
+    pub fn zoom(self) -> f32 {
+        f32::from(self.0) / 100.0
+    }
+
+    /// The label the Settings screen offers.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self.0 {
+            80 => "80%",
+            90 => "90%",
+            110 => "110%",
+            125 => "125%",
+            150 => "150%",
+            175 => "175%",
+            200 => "200%",
+            _ => "100%",
+        }
+    }
+
+    /// The next size up, or this one at the largest.
+    #[must_use]
+    pub fn larger(self) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|size| size.0 > self.0)
+            .unwrap_or(self)
+    }
+
+    /// The next size down, or this one at the smallest.
+    #[must_use]
+    pub fn smaller(self) -> Self {
+        Self::ALL
+            .into_iter()
+            .rev()
+            .find(|size| size.0 < self.0)
+            .unwrap_or(self)
+    }
+}
+
+impl Default for InterfaceSize {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+
+/// Where the viewer sits: at a desk with a pointer, or across a room with a
+/// remote. [`crate::ui::theme::layout::Density`] is what screens read; this
+/// is the stored choice it is made from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    /// The window as written: a pointer, window buttons, the full rail.
+    #[default]
+    Desktop,
+    /// The ten-foot layout: zoomed for distance, inside the overscan-safe
+    /// area, full screen, the rail as an icon strip.
+    Tv,
+}
+
+impl Layout {
+    /// The value the settings file keeps, and what `CHEWVY_LAYOUT` names.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Tv => "tv",
+        }
+    }
+
+    /// The layout `key` names, ignoring case and surrounding space; `None` for
+    /// anything else, so a caller decides what an unknown value falls back to.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "desktop" => Some(Self::Desktop),
+            "tv" | "television" | "ten-foot" | "tenfoot" => Some(Self::Tv),
+            _ => None,
+        }
+    }
+
+    /// The label the Settings screen offers.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Tv => "TV",
+        }
+    }
+
+    /// What the choice does, written under it.
+    #[must_use]
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Desktop => "For a desk: window buttons, the full sidebar, sized by the system.",
+            Self::Tv => {
+                "For a television across the room: larger, full screen, kept clear of the \
+                 screen's edges. F10 switches on any screen."
+            }
+        }
+    }
+
+    /// The choices the screen offers, in the order it draws them.
+    pub const ALL: [Self; 2] = [Self::Desktop, Self::Tv];
+
+    /// The other layout: what F10 switches to.
+    #[must_use]
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Desktop => Self::Tv,
+            Self::Tv => Self::Desktop,
+        }
+    }
 }
 
 /// Which photograph sits behind the glass. A pinned title is not a choice
@@ -78,8 +237,10 @@ pub struct Settings {
     /// Ask the server to keep this client's watched state in step. Off until it
     /// is asked for.
     pub progress_sync: bool,
-    /// Prefer hardware decoding where the player can use it.
-    pub hardware_decoding: bool,
+    /// Where the player decodes video.
+    pub decoding: Decoding,
+    /// How much GPU work and memory the player spends on the picture.
+    pub video_quality: VideoQuality,
     /// Poster width the grid lays out with.
     pub poster_size: PosterSize,
     /// Move HDR and Dolby Vision videos to the HDR window as soon as they are
@@ -95,13 +256,20 @@ pub struct Settings {
     pub background: Background,
     /// Themes may show backdrops from the user's own servers.
     pub library_art: bool,
+    /// How large the interface is drawn, over the system's scale.
+    pub interface_size: InterfaceSize,
+    /// Desk or television; `--tv` and `CHEWVY_LAYOUT` override it for a run.
+    pub layout: Layout,
+    /// The one-time "Using a television?" offer has been answered.
+    pub tv_offered: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             progress_sync: false,
-            hardware_decoding: true,
+            decoding: Decoding::default(),
+            video_quality: VideoQuality::default(),
             poster_size: PosterSize::default(),
             hdr_auto: false,
             hdr_fullscreen: true,
@@ -109,6 +277,20 @@ impl Default for Settings {
             check_updates: true,
             background: Background::Automatic,
             library_art: true,
+            interface_size: InterfaceSize::NORMAL,
+            layout: Layout::Desktop,
+            tv_offered: false,
+        }
+    }
+}
+
+impl Settings {
+    /// The playback choices [`crate::player::start`] takes.
+    #[must_use]
+    pub fn video(&self) -> Video {
+        Video {
+            decoding: self.decoding,
+            quality: self.video_quality,
         }
     }
 }
@@ -119,7 +301,14 @@ impl Default for Settings {
 #[serde(default)]
 struct Stored {
     progress_sync: bool,
+    /// The on/off switch decoding was before [`Stored::decoding`]. Still
+    /// written, as "anything but Software", so an older version reading this
+    /// file keeps the closest choice it has.
     hardware_decoding: bool,
+    /// Absent from a file an older version wrote: [`Stored::hardware_decoding`]
+    /// then decides.
+    decoding: Option<Decoding>,
+    video_quality: VideoQuality,
     poster_size: PosterSize,
     hdr_auto: bool,
     hdr_fullscreen: bool,
@@ -127,13 +316,22 @@ struct Stored {
     check_updates: bool,
     background: String,
     library_art: bool,
+    /// In percent; any number reads as the nearest offered size.
+    interface_size: u16,
+    /// A key, so a layout a later version adds reads as Desktop here instead
+    /// of failing the whole file.
+    layout: String,
+    tv_offered: bool,
 }
 
 // A field the file leaves out takes the app's default (hardware decoding on),
-// not the type's zero value.
+// not the type's zero value; `decoding` stays unset so that an older file's
+// `hardware_decoding` is what is read.
 impl Default for Stored {
     fn default() -> Self {
-        Self::from(Settings::default())
+        let mut stored = Self::from(Settings::default());
+        stored.decoding = None;
+        stored
     }
 }
 
@@ -141,7 +339,9 @@ impl From<Settings> for Stored {
     fn from(value: Settings) -> Self {
         Self {
             progress_sync: value.progress_sync,
-            hardware_decoding: value.hardware_decoding,
+            hardware_decoding: value.decoding != Decoding::Software,
+            decoding: Some(value.decoding),
+            video_quality: value.video_quality,
             poster_size: value.poster_size,
             hdr_auto: value.hdr_auto,
             hdr_fullscreen: value.hdr_fullscreen,
@@ -149,6 +349,9 @@ impl From<Settings> for Stored {
             check_updates: value.check_updates,
             background: value.background.key().to_owned(),
             library_art: value.library_art,
+            interface_size: value.interface_size.percent(),
+            layout: value.layout.key().to_owned(),
+            tv_offered: value.tv_offered,
         }
     }
 }
@@ -157,7 +360,12 @@ impl From<Stored> for Settings {
     fn from(value: Stored) -> Self {
         Self {
             progress_sync: value.progress_sync,
-            hardware_decoding: value.hardware_decoding,
+            decoding: value.decoding.unwrap_or(if value.hardware_decoding {
+                Decoding::Auto
+            } else {
+                Decoding::Software
+            }),
+            video_quality: value.video_quality,
             poster_size: value.poster_size,
             hdr_auto: value.hdr_auto,
             hdr_fullscreen: value.hdr_fullscreen,
@@ -165,6 +373,9 @@ impl From<Stored> for Settings {
             check_updates: value.check_updates,
             background: Background::from_key(&value.background),
             library_art: value.library_art,
+            interface_size: InterfaceSize::nearest(value.interface_size),
+            layout: Layout::from_key(&value.layout).unwrap_or_default(),
+            tv_offered: value.tv_offered,
         }
     }
 }

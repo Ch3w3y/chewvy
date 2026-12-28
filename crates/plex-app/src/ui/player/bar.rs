@@ -22,6 +22,8 @@ const TIME_W: f32 = 76.0;
 const BTN: f32 = 40.0;
 /// The loudest volume the speaker draws with one wave, of mpv's 0 to 150.
 const QUIET: f64 = 50.0;
+/// The Play/Pause button's hint, which also names it for the keyboard focus.
+const PLAY_HINT: &str = "Play/Pause (Space)";
 
 /// The whole bottom band.
 pub(super) fn bottom(
@@ -77,6 +79,18 @@ fn seek_row(
     seek_bar(ov, root, track, p, artwork);
 }
 
+/// How many seconds one press seeks from the focused seek bar after `run`
+/// presses in a row: 10 seconds to place it, then 30 and 60 while the key
+/// stays down, so crossing a film takes seconds and a nudge is still exact.
+#[must_use]
+pub(super) fn held_seek_step(run: u32) -> f64 {
+    match run {
+        0..=7 => 10.0,
+        8..=23 => 30.0,
+        _ => 60.0,
+    }
+}
+
 fn x_to_time(track: Rect, x: f32, duration: f64) -> f64 {
     let t = ((x - track.left()) / track.width()).clamp(0.0, 1.0);
     f64::from(t) * duration
@@ -113,7 +127,29 @@ fn seek_bar(
             p.seek_to(to, true);
         }
     }
-    let active = resp.hovered() || ov.scrub.is_some();
+    // With the focus on the bar Left and Right seek, further the longer
+    // the key is held.
+    crate::ui::tenfoot::claim(&resp, crate::ui::tenfoot::Claim::Horizontal);
+    if resp.has_focus() && crate::ui::tenfoot::active(root.ctx()) {
+        let (back, on) = root.input(|i| {
+            (
+                i.num_presses(egui::Key::ArrowLeft),
+                i.num_presses(egui::Key::ArrowRight),
+            )
+        });
+        if back + on > 0 {
+            let step = held_seek_step(ov.seek_run);
+            p.seek_by(step * (on as f64 - back as f64));
+            ov.seek_run = ov.seek_run.saturating_add((back + on) as u32);
+        } else if root
+            .input(|i| !i.key_down(egui::Key::ArrowLeft) && !i.key_down(egui::Key::ArrowRight))
+        {
+            ov.seek_run = 0;
+        }
+    } else {
+        ov.seek_run = 0;
+    }
+    let active = resp.hovered() || resp.has_focus() || ov.scrub.is_some();
     paint_track(root, hit, p, ov.scrub, active);
     controls::ring_when_focused(root.painter(), &resp, hit, 6.0);
     if let Some(hover) = resp.hover_pos().or_else(|| {
@@ -229,21 +265,28 @@ fn preview(root: &egui::Ui, track: Rect, secs: f64, x: f32, p: &Player, artwork:
 
 /// Left: play, ±10 s, next, volume. Right: chapters, audio, subtitles, speed, settings, info, fullscreen.
 fn transport(ov: &mut Overlay, root: &mut egui::Ui, screen: Rect, y: f32, p: &mut Player) {
-    let at = |x: f32| Rect::from_center_size(pos2(x, y), vec2(BTN, BTN));
-    let mut x = screen.left() + SIDE + BTN / 2.0;
+    // Across a room the buttons are larger; their pitch grows with them.
+    let btn = crate::ui::tenfoot::target(root.ctx(), BTN);
+    let at = |x: f32| Rect::from_center_size(pos2(x, y), vec2(btn, btn));
+    let mut x = screen.left() + SIDE + btn / 2.0;
     let paused = p.snapshot().paused;
     let play = if paused { Icon::Play } else { Icon::Pause };
     let cell = at(x).expand(4.0);
-    if icon_button(
-        root,
-        cell,
-        (play, Size::Transport),
-        "Play/Pause (Space)",
-        false,
-    ) {
+    // One row for the arrows, left to right across the whole band, entered
+    // at the button it was left on.
+    crate::ui::tenfoot::enter(
+        root.ctx(),
+        "player-transport",
+        crate::ui::tenfoot::Group::row().remembering(),
+    );
+    if std::mem::take(&mut ov.focus_play) {
+        let id = root.id().with(PLAY_HINT);
+        root.ctx().memory_mut(|m| m.request_focus(id));
+    }
+    if icon_button(root, cell, (play, Size::Transport), PLAY_HINT, false) {
         p.toggle_pause();
     }
-    x += BTN + 12.0;
+    x += btn + 12.0;
     if icon_button(
         root,
         at(x),
@@ -253,7 +296,7 @@ fn transport(ov: &mut Overlay, root: &mut egui::Ui, screen: Rect, y: f32, p: &mu
     ) {
         p.seek_by(-10.0);
     }
-    x += BTN + 8.0;
+    x += btn + 8.0;
     if icon_button(
         root,
         at(x),
@@ -264,15 +307,16 @@ fn transport(ov: &mut Overlay, root: &mut egui::Ui, screen: Rect, y: f32, p: &mu
         p.seek_by(10.0);
     }
     if let Some(next) = ov.next_up(p) {
-        x += BTN + 8.0;
+        x += btn + 8.0;
         let label = format!("Next: {}", next.label);
         if icon_button(root, at(x), (Icon::Next, Size::Regular), &label, false) {
             ov.autoplay_now(p);
         }
     }
-    x += BTN + 12.0;
+    x += btn + 12.0;
     volume(root, at(x), p);
     right_buttons(ov, root, screen, y, p);
+    crate::ui::tenfoot::leave(root.ctx());
 }
 
 impl Overlay {
@@ -312,6 +356,19 @@ fn volume(root: &mut egui::Ui, icon_rect: Rect, p: &Player) {
             if muted {
                 p.set_mute(false);
             }
+        }
+    }
+    // With the focus on the track Left and Right are the volume.
+    crate::ui::tenfoot::claim(&resp, crate::ui::tenfoot::Claim::Horizontal);
+    if resp.has_focus() && crate::ui::tenfoot::active(root.ctx()) {
+        let (down, up) = root.input(|i| {
+            (
+                i.num_presses(egui::Key::ArrowLeft),
+                i.num_presses(egui::Key::ArrowRight),
+            )
+        });
+        if down + up > 0 {
+            p.set_volume(vol + 5.0 * (up as f64 - down as f64));
         }
     }
     let line = Rect::from_center_size(track.center(), vec2(track.width(), 4.0));
@@ -366,24 +423,14 @@ fn right_buttons(ov: &mut Overlay, root: &mut egui::Ui, screen: Rect, y: f32, p:
     entries.push((Icon::Quality, "Quality", Some(Menu::Quality)));
     entries.push((Icon::Settings, "Settings", Some(Menu::Settings)));
     entries.push((Icon::Info, "Info (I)", None));
-    let mut x = screen.right() - SIDE - BTN / 2.0;
-    let fs_icon = if super::is_fullscreen(root.ctx()) {
-        Icon::FullscreenExit
-    } else {
-        Icon::Fullscreen
-    };
-    if icon_button(
-        root,
-        Rect::from_center_size(pos2(x, y), vec2(BTN, BTN)),
-        (fs_icon, Size::Regular),
-        "Fullscreen (F)",
-        false,
-    ) {
-        ov.toggle_fullscreen(root.ctx());
-    }
-    for (icon, hint, menu) in entries.into_iter().rev() {
-        x -= BTN + 8.0;
-        let rect = Rect::from_center_size(pos2(x, y), vec2(BTN, BTN));
+    let btn = crate::ui::tenfoot::target(root.ctx(), BTN);
+    let right = screen.right() - SIDE - btn / 2.0;
+    // Drawn left to right, so the arrows step through them in the order
+    // they are seen.
+    let count = entries.len();
+    for (index, (icon, hint, menu)) in entries.into_iter().enumerate() {
+        let x = right - (count - index) as f32 * (btn + 8.0);
+        let rect = Rect::from_center_size(pos2(x, y), vec2(btn, btn));
         let on = match menu {
             Some(m) => ov.menu == Some(m),
             None => ov.info,
@@ -401,6 +448,20 @@ fn right_buttons(ov: &mut Overlay, root: &mut egui::Ui, screen: Rect, y: f32, p:
                 }
             }
         }
+    }
+    let fs_icon = if super::is_fullscreen(root.ctx()) {
+        Icon::FullscreenExit
+    } else {
+        Icon::Fullscreen
+    };
+    if icon_button(
+        root,
+        Rect::from_center_size(pos2(right, y), vec2(btn, btn)),
+        (fs_icon, Size::Regular),
+        "Fullscreen (F)",
+        false,
+    ) {
+        ov.toggle_fullscreen(root.ctx());
     }
 }
 
@@ -555,4 +616,18 @@ fn pill(root: &mut egui::Ui, rect: Rect, label: &str, primary: bool) -> bool {
     );
     controls::ring_when_focused(painter, &resp, rect, 15.0);
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::held_seek_step;
+
+    #[test]
+    fn a_held_seek_key_covers_more_the_longer_it_is_held() {
+        assert!((held_seek_step(0) - 10.0).abs() < f64::EPSILON);
+        assert!((held_seek_step(7) - 10.0).abs() < f64::EPSILON);
+        assert!((held_seek_step(8) - 30.0).abs() < f64::EPSILON);
+        assert!((held_seek_step(24) - 60.0).abs() < f64::EPSILON);
+        assert!((held_seek_step(u32::MAX) - 60.0).abs() < f64::EPSILON);
+    }
 }

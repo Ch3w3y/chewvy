@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! The `chewvy` desktop binary.
 //!
 //! With no arguments it runs the app ([`plex_app::watch`]). The flags below are
@@ -28,6 +29,14 @@
 //! fixture built by `ensure_fixture`. On Windows and macOS the two EGL-backed
 //! modes above say they need the Linux harness and exit with status 2; the
 //! window modes and the no-argument app run everywhere.
+//!
+//! A release build on Windows is a GUI-subsystem program: no console window
+//! opens beside the app, and closing a terminal cannot kill it. The
+//! command-line modes attach to the console they were started from
+//! ([`plex_app::diag::attach_parent_console`]) so their output still shows.
+//! Logs go to stderr and, for the app and the server diagnostics, to a
+//! rotated file ([`plex_app::diag::log_dir`]); a panic anywhere leaves a crash
+//! report there.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -40,48 +49,6 @@ use plex_app::gl::SharedGl;
 use plex_app::overlay::VideoTexture;
 #[cfg(target_os = "linux")]
 use plex_app::render::{peak_rss_kib, MpvGlSession, SessionConfig};
-
-/// The binary's own `log` sink: everything the shell host logs (`log::error!`
-/// and `log::info!` in `plex_app::shell::host`) goes to **stderr**, so a failed
-/// window/GL setup is visible in the harness log instead of being discarded.
-/// `env_logger` is a dev-dependency of this crate, so the binary implements the
-/// two traits `log` needs rather than taking on a runtime dependency.
-struct StderrLogger;
-
-impl log::Log for StderrLogger {
-    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
-        // zbus logs every D-Bus frame at info; only its warnings are useful.
-        if meta.target().starts_with("zbus") && meta.level() > log::Level::Warn {
-            return false;
-        }
-        meta.level() <= log::max_level()
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            eprintln!("LOG {} {}", record.level(), record.args());
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-static STDERR_LOGGER: StderrLogger = StderrLogger;
-
-/// Install [`StderrLogger`]. Default level is `info`; `RUST_LOG=debug|trace|
-/// info|warn|error|off` changes it (an unparsable value keeps `info`).
-fn init_logging() {
-    let level = std::env::var("RUST_LOG")
-        .ok()
-        .and_then(|v| v.trim().parse::<log::LevelFilter>().ok())
-        .unwrap_or(log::LevelFilter::Info);
-    // Only one logger may be installed per process; this binary logs once.
-    let installed = log::set_logger(&STDERR_LOGGER).is_ok();
-    log::set_max_level(level);
-    if installed {
-        log::debug!("stderr logger installed level={level}");
-    }
-}
 
 /// Take the next argv slot (a flag's value) without indexing.
 fn take_value(argv: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -155,7 +122,8 @@ impl Args {
 }
 
 fn usage() -> &'static str {
-    "usage: chewvy [--smoke [--fixture PATH] [--frames N]] [--smoke-frames N] [--smoke-label-frames N]\n\
+    "usage: chewvy [--tv] | [--smoke [--fixture PATH] [--frames N]] [--smoke-frames N] [--smoke-label-frames N]\n\
+       \x20 --tv                  start the app in the TV layout for this run (CHEWVY_LAYOUT=tv|desktop does the same)\n\
        \x20 --smoke               surfaceless EGL + llvmpipe composite measurement (default)\n\
        \x20 --smoke-frames N       video window host: fixture pumped into a real window, exit after N frames\n\
        \x20 --smoke-label-frames N label-only window host, exit after N presented frames\n\
@@ -492,13 +460,85 @@ fn run_window_host(frames: u32) -> Result<u32, String> {
     Ok(presented)
 }
 
+/// Load libmpv before any window opens (`plex_player::load`).
+///
+/// On Windows libmpv is loaded at run time, so a missing `libmpv-2.dll` or a
+/// missing dependency of it (`vulkan-1.dll`, which only a graphics driver
+/// installs: VMs, Remote Desktop sessions and old integrated GPUs lack it)
+/// lands here instead of in the Windows loader's own error box before `main`.
+/// The dialog names the likely cause and carries the system's error text; the
+/// silent in-app update path depends on it, since it skips the installer's
+/// Vulkan check. Returns `false` when the app must not start.
+fn preflight_player() -> bool {
+    match plex_player::load() {
+        Ok(api) => {
+            log::info!(
+                "libmpv: {} (client API {})",
+                api.library(),
+                api.client_api()
+            );
+            if api.below_supported() {
+                log::warn!(
+                    "libmpv client API {} is older than the {} this build is made for; \
+                     options added since may be refused",
+                    api.client_api(),
+                    plex_player::api::SUPPORTED_CLIENT_API
+                );
+            }
+            true
+        }
+        Err(err) => {
+            plex_app::gl::support::report_graphics_failure(&err.user_message());
+            false
+        }
+    }
+}
+
+/// Start the app in the TV layout for this run (not stored).
+const TV_FLAG: &str = "--tv";
+
+/// Whether `argv` starts the app itself: no arguments, or only the app's own
+/// layout flag. A smoke or server mode never takes `--tv`.
+fn is_app_run(argv: &[String]) -> bool {
+    argv.iter().all(|arg| arg == TV_FLAG)
+}
+
 fn main() {
-    init_logging();
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.is_empty() {
+    // The app's own flags (`--tv`) still start the app; anything else is one
+    // of the measurement or server modes below.
+    let app = is_app_run(&argv);
+    if !app {
+        // Before anything prints: a GUI-subsystem exe has no stdout until it
+        // borrows its parent's console.
+        plex_app::diag::attach_parent_console();
+    }
+    if argv.iter().any(|arg| arg == TV_FLAG) {
+        plex_app::ui::request_tv_layout();
+    }
+    // The app and the two server modes keep a log file; the smoke modes are
+    // measurements whose output is their stdout/stderr alone.
+    let server_mode = matches!(
+        argv.first().map(String::as_str),
+        Some("--capture" | "--diagnose-servers")
+    );
+    plex_app::diag::init(plex_app::diag::Options {
+        file: app || server_mode,
+        dialog: app,
+    });
+    if app {
+        if !preflight_player() {
+            plex_app::diag::flush();
+            std::process::exit(1);
+        }
+        // Off the start path: on Windows it may wait on files the previous
+        // process still has mapped. An install waits for it (update::tidy).
         plex_app::update::tidy();
-        if let Err(e) = plex_app::watch::run() {
-            eprintln!("chewvy: {e}");
+        let ran = plex_app::watch::run();
+        plex_app::diag::flush();
+        if let Err(e) = ran {
+            log::error!("chewvy: {e}");
+            plex_app::diag::flush();
             std::process::exit(1);
         }
         return;
@@ -584,5 +624,23 @@ fn main() {
             );
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_app_starts_bare_or_with_its_layout_flag_only() {
+        assert!(is_app_run(&argv(&[])));
+        assert!(is_app_run(&argv(&["--tv"])));
+        assert!(!is_app_run(&argv(&["--smoke"])));
+        assert!(!is_app_run(&argv(&["--tv", "--smoke"])));
+        assert!(!is_app_run(&argv(&["--capture", "/"])));
     }
 }

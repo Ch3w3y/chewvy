@@ -21,9 +21,15 @@ use crate::ui::{bleed, cards, home, images, theme};
 mod block;
 
 /// The hero's height bounds; between them it is [`HEIGHT_SHARE`] of the window.
-const HEIGHT_RANGE: [f32; 2] = [440.0, 560.0];
+/// The floor is what a plain title, its meta line, a line of summary and the
+/// buttons need under the window buttons.
+const HEIGHT_RANGE: [f32; 2] = [360.0, 560.0];
 /// The share of the window's height the hero takes.
 const HEIGHT_SHARE: f32 = 0.6;
+/// What a window keeps under the hero whatever its height: the first shelf's
+/// title and the top of its cards, so a short window still shows that Home
+/// goes on below the hero instead of ending at it.
+const SHELF_PEEK: f32 = 200.0;
 /// How far the art runs on under the first shelf before its mask fades it out.
 const ART_OVERHANG: f32 = 120.0;
 /// A pager dot's painted radius.
@@ -40,10 +46,18 @@ pub const SLOTS: usize = 5;
 /// Seconds one hero item stays up before the carousel moves on.
 pub const AUTO_ADVANCE_SECS: f32 = 8.0;
 
-/// The hero's height in a window `window_height` points tall.
+/// The hero's height in a window `window_height` points tall: its share of
+/// the window, never so tall that the first shelf is pushed out of a short
+/// window, and never under the floor its own text needs.
 #[must_use]
 pub fn height(window_height: f32) -> f32 {
-    (window_height * HEIGHT_SHARE).clamp(HEIGHT_RANGE[0], HEIGHT_RANGE[1])
+    let [floor, ceiling] = HEIGHT_RANGE;
+    if !window_height.is_finite() {
+        return floor;
+    }
+    (window_height * HEIGHT_SHARE)
+        .min(window_height - SHELF_PEEK)
+        .clamp(floor, ceiling)
 }
 
 /// The hero item one index down from `index`, wrapping at the end back to the
@@ -147,13 +161,19 @@ pub fn show(
     let item = items.get(index).copied()?;
 
     let art_rect = bleed::rect(window, hero.min.y, hero.height() + ART_OVERHANG);
-    let texture = artwork.texture(
+    let texture = artwork.hero_texture(
         home::hero_art(item),
         art_rect.width() as u32,
         art_rect.height() as u32,
     );
     bleed::paint(ui.ctx(), art_rect, texture, bleed::Mask::Hero);
+    let was_held = block::held_focus(ui.ctx());
     let pick = block::show(ui, hero, id, item, artwork, playable, servers.of(item));
+    // The focus coming up from a shelf brings the whole hero back, not just
+    // the strip its buttons are in.
+    if !was_held && block::held_focus(ui.ctx()) && crate::ui::tenfoot::by_keyboard(ui.ctx()) {
+        ui.scroll_to_rect(hero, Some(egui::Align::TOP));
+    }
     if count > 1 {
         paint_dots(ui, hero, count, index);
     }
@@ -165,10 +185,13 @@ pub fn show(
 fn carousel(ui: &mut egui::Ui, hero: egui::Rect, id: Id, count: usize) -> usize {
     // Whether the pointer is over the hero decides whether the countdown runs
     // this frame, and it is read before anything is drawn.
+    // The keyboard's focus on a hero button holds the carousel as the
+    // pointer does: Enter must act on the title that was on show.
     let hovered = ui
         .ctx()
         .pointer_interact_pos()
-        .is_some_and(|pos| hero.contains(pos));
+        .is_some_and(|pos| hero.contains(pos))
+        || block::held_focus(ui.ctx());
     let dt = ui.ctx().input(|input| input.predicted_dt);
     let state = ui.ctx().data_mut(|data| {
         let carousel =
@@ -207,6 +230,13 @@ fn carousel(ui: &mut egui::Ui, hero: egui::Rect, id: Id, count: usize) -> usize 
 /// dot, so a dot is a target and not a hairline.
 fn dot_clicks(ui: &mut egui::Ui, hero: egui::Rect, id: Id, count: usize) -> Option<usize> {
     let mut clicked = None;
+    // Left to the pointer: the arrows move between the hero's buttons and
+    // the shelves, and the carousel turns by itself.
+    crate::ui::tenfoot::enter(
+        ui.ctx(),
+        "hero-dots",
+        crate::ui::tenfoot::Group::pointer_only(),
+    );
     for (ordinal, rect) in dot_rects(hero, count).into_iter().enumerate() {
         let box_id = id.with(("hero-dot", ordinal));
         let response = cards::pointer(ui.interact(rect, box_id, Sense::click()))
@@ -221,6 +251,7 @@ fn dot_clicks(ui: &mut egui::Ui, hero: egui::Rect, id: Id, count: usize) -> Opti
             clicked = Some(ordinal);
         }
     }
+    crate::ui::tenfoot::leave(ui.ctx());
     clicked
 }
 

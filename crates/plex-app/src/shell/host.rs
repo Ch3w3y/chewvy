@@ -47,6 +47,15 @@
 //! * `exiting` releases painter -> glow loader -> unbound context -> EGL
 //!   surface -> context -> display -> window in that order (see
 //!   [`GlutinWindowContext`]); the example relies on its struct field order.
+//!   Before any of that the playing item is stopped with the window context
+//!   current, so mpv's render context is never freed after its GL context.
+//! * A minimised, zero-size or occluded window is not painted (`host/pacing.rs`),
+//!   and while the HDR window plays the app window repaints at most every
+//!   `HDR_WINDOW_FRAME` (100 ms).
+//! * A failed `swap_buffers` no longer ends the run silently: it is retried
+//!   with back-off, the surface recreated once, and a lost context (robust
+//!   contexts report it, [`crate::gl::reset`]) or a present that keeps
+//!   failing is shown to the user before the window closes.
 //!
 //! Adds the **video mode** of the same host: [`run_host_video_frames`],
 //! [`VideoMode`] and [`VideoRunReport`]. In that mode `RedrawRequested` runs one
@@ -70,6 +79,12 @@
 //! Plex sign-in, which [`crate::watch`] runs before this host is entered.
 
 #![allow(unsafe_code)]
+
+// The ANGLE decisions are plain functions, tested on every platform; only the
+// Windows build creates a context with them.
+#[cfg(any(windows, test))]
+mod angle;
+mod pacing;
 
 use std::error::Error;
 use std::num::NonZeroU32;
@@ -182,11 +197,10 @@ impl GlutinWindowContext {
         title: &str,
         swap_interval: glutin::surface::SwapInterval,
         player_frame: Option<[u32; 2]>,
+        gl_api: WindowGl,
     ) -> Result<Self, Box<dyn Error>> {
-        use glutin::context::NotCurrentGlContext as _;
         use glutin::display::GetGlDisplay as _;
         use glutin::display::GlDisplay as _;
-        use glutin::prelude::GlSurface as _;
 
         // The label mode keeps the upstream example's resizable 800x600 logical
         // window. The video mode asks for a fixed physical window of exactly the
@@ -217,6 +231,10 @@ impl GlutinWindowContext {
             winit_window_builder.with_name(APP_ID, "chewvy")
         };
 
+        // No acceleration is *required*, so a machine with only a software
+        // format still gets a window that can say what is wrong; the picker
+        // below then prefers a hardware-accelerated format over everything
+        // else ([`crate::gl::pick`]).
         let config_template_builder = glutin::config::ConfigTemplateBuilder::new()
             .prefer_hardware_accelerated(None)
             .with_depth_size(0)
@@ -229,35 +247,35 @@ impl GlutinWindowContext {
         // back to vulkan-copy), so Linux asks for EGL first and keeps GLX as
         // the fallback. Windows keeps glutin's WGL-first default; macOS (CGL)
         // ignores the preference and picks its own API.
-        #[cfg(target_os = "linux")]
-        let api_preference = glutin_winit::ApiPreference::PreferEgl;
-        #[cfg(not(target_os = "linux"))]
-        let api_preference = glutin_winit::ApiPreference::FallbackEgl;
+        //
+        // The experimental ANGLE context ([`WindowGl::Angle`]) asks for EGL
+        // first; glutin itself falls back to WGL when ANGLE's display cannot
+        // be created (`glutin-0.32.3/src/display.rs:239-245`).
+        let api_preference = match gl_api {
+            WindowGl::Native => native_api_preference(),
+            #[cfg(windows)]
+            WindowGl::Angle => glutin_winit::ApiPreference::PreferEgl,
+        };
         // D13: the config picker cannot report "no config" - glutin types it as
         // `FnOnce(..) -> Config`, so an empty iterator leaves `expect` as the
         // only way out. Catching it here turns "this display has no usable
         // OpenGL configuration" into a reported error instead of an abort.
-        let (mut window, gl_config) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                glutin_winit::DisplayBuilder::new()
-                    .with_preference(api_preference)
-                    .with_window_attributes(Some(winit_window_builder.clone()))
-                    .build(
-                        event_loop,
-                        config_template_builder,
-                        |mut config_iterator| {
-                            // See the catch above: the picker has no Result to return.
-                            #[allow(clippy::expect_used)]
-                        config_iterator.next().expect(
-                            "failed to find a matching configuration for creating glutin config",
-                        )
-                        },
+        let (window, gl_config) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            glutin_winit::DisplayBuilder::new()
+                .with_preference(api_preference)
+                .with_window_attributes(Some(winit_window_builder.clone()))
+                .build(event_loop, config_template_builder, |config_iterator| {
+                    // See the catch above: the picker has no Result to return.
+                    #[allow(clippy::expect_used)]
+                    crate::gl::pick::pick_config(config_iterator).expect(
+                        "failed to find a matching configuration for creating glutin config",
                     )
-            }))
-            .map_err(|_| {
-                "failed to find a matching configuration for creating glutin config".to_owned()
-            })?
-            .map_err(|e| format!("failed to build the glutin display: {e}"))?;
+                })
+        }))
+        .map_err(|_| {
+            "failed to find a matching configuration for creating glutin config".to_owned()
+        })?
+        .map_err(|e| format!("failed to build the glutin display: {e}"))?;
         let gl_display = gl_config.display();
         log::debug!("found gl_config: {gl_config:?}");
 
@@ -277,26 +295,66 @@ impl GlutinWindowContext {
         // (`glutin/src/api/cgl/context.rs`, `api/cgl/config.rs`), so the same
         // request is accepted there and the GLES fallback below is a Linux/WGL
         // path only. Linux keeps the unversioned request it has always used.
-        #[cfg(target_os = "linux")]
-        let context_attributes =
-            glutin::context::ContextAttributesBuilder::new().build(raw_window_handle);
-        #[cfg(not(target_os = "linux"))]
-        let context_attributes = glutin::context::ContextAttributesBuilder::new()
-            .with_context_api(glutin::context::ContextApi::OpenGl(Some(
-                // The same constant the startup message states as Chewvy's
-                // requirement, so message and request cannot drift apart.
-                glutin::context::Version::new(
-                    crate::gl::support::GL_REQUEST.0,
-                    crate::gl::support::GL_REQUEST.1,
-                ),
-            )))
-            .with_profile(glutin::context::GlProfile::Core)
-            .build(raw_window_handle);
+        //
+        // The desktop context is asked for with `LOSE_CONTEXT_ON_RESET`
+        // robustness first: after a driver reset (a Windows TDR, a GPU
+        // switch) such a context reports the reset ([`crate::gl::reset`])
+        // instead of leaving the process to crash in the driver. glutin
+        // refuses that request outright where the WGL/EGL robustness
+        // extension is missing, so the same request without it follows.
+        let robust = glutin::context::Robustness::RobustLoseContextOnReset;
+        let not_robust = glutin::context::Robustness::NotRobust;
         let fallback_context_attributes = glutin::context::ContextAttributesBuilder::new()
             .with_context_api(glutin::context::ContextApi::Gles(None))
             .build(raw_window_handle);
+        // ANGLE speaks OpenGL ES only, so its EGL display is asked for ES 3.0
+        // (what mpv's `d3d11-egl` interop wants, `hwdec_d3d11egl.c:140-143`)
+        // instead of desktop GL; robustness first, as below.
+        #[cfg(windows)]
+        if gl_api == WindowGl::Angle {
+            if let glutin::display::Display::Egl(egl) = &gl_display {
+                log_angle_display(egl);
+                let gles3 = |robustness| {
+                    glutin::context::ContextAttributesBuilder::new()
+                        .with_robustness(robustness)
+                        .with_context_api(glutin::context::ContextApi::Gles(Some(
+                            glutin::context::Version::new(3, 0),
+                        )))
+                        .build(raw_window_handle)
+                };
+                // SAFETY: `gl_config` belongs to `gl_display`, and the raw
+                // window handle is the window `DisplayBuilder` just created,
+                // which the returned context never outlives (field order).
+                let not_current = unsafe {
+                    gl_display
+                        .create_context(&gl_config, &gles3(robust))
+                        .or_else(|_| gl_display.create_context(&gl_config, &gles3(not_robust)))
+                        .map_err(|e| format!("ANGLE: no OpenGL ES 3.0 context: {e}"))?
+                };
+                return Self::finish(
+                    event_loop,
+                    winit_window_builder,
+                    window,
+                    gl_config,
+                    gl_display,
+                    not_current,
+                    swap_interval,
+                );
+            }
+            log::warn!(
+                "window host: ANGLE's EGL display could not be created; glutin fell back to WGL"
+            );
+        }
         let not_current_gl_context = unsafe {
-            gl_display.create_context(&gl_config, &context_attributes)
+            gl_display
+                .create_context(&gl_config, &desktop_attributes(robust, raw_window_handle))
+                .or_else(|err| {
+                    log::info!("window host: no robust GL context ({err}); asking without robustness");
+                    gl_display.create_context(
+                        &gl_config,
+                        &desktop_attributes(not_robust, raw_window_handle),
+                    )
+                })
                 .or_else(|_| {
                     log::debug!(
                         "failed to create gl_context with attributes, retrying with fallback GLES attributes"
@@ -308,6 +366,32 @@ impl GlutinWindowContext {
                 })
                 .map_err(|e| format!("failed to create context even with fallback attributes: {e}"))?
         };
+        Self::finish(
+            event_loop,
+            winit_window_builder,
+            window,
+            gl_config,
+            gl_display,
+            not_current_gl_context,
+            swap_interval,
+        )
+    }
+
+    /// The common end of [`Self::new`]: the window (if the backend did not
+    /// already make one), its surface, the context made current on it and the
+    /// swap interval.
+    fn finish(
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        winit_window_builder: winit::window::WindowAttributes,
+        mut window: Option<winit::window::Window>,
+        gl_config: glutin::config::Config,
+        gl_display: glutin::display::Display,
+        not_current_gl_context: glutin::context::NotCurrentContext,
+        swap_interval: glutin::surface::SwapInterval,
+    ) -> Result<Self, Box<dyn Error>> {
+        use glutin::context::NotCurrentGlContext as _;
+        use glutin::display::GlDisplay as _;
+        use glutin::prelude::GlSurface as _;
 
         // This is where the window is created if the backend did not create it
         // while searching for a suitable gl_config.
@@ -315,7 +399,7 @@ impl GlutinWindowContext {
             Some(w) => w,
             None => {
                 log::debug!("window doesn't exist yet: creating one with finalize_window");
-                glutin_winit::finalize_window(event_loop, winit_window_builder.clone(), &gl_config)?
+                glutin_winit::finalize_window(event_loop, winit_window_builder, &gl_config)?
             }
         };
         let (width, height): (u32, u32) = window.inner_size().into();
@@ -367,13 +451,12 @@ impl GlutinWindowContext {
     /// [`SharedGl::make_current`] for `mpv_render_context_render`, which takes
     /// the current-context slot from this window's context (EGL allows only one
     /// current context per thread, and rebinding between two contexts is legal).
-    /// The label-only mode has one context and never re-binds, which is why this
-    /// is Linux/video-mode only.
+    /// The label-only mode has one context and only re-binds it at exit, so
+    /// that the player's render context is freed against it.
     ///
     /// # Errors
     ///
     /// glutin's own error text if `eglMakeCurrent` fails.
-    #[cfg(target_os = "linux")]
     fn bind(&self) -> Result<(), Box<dyn Error>> {
         use glutin::context::PossiblyCurrentGlContext as _;
         self.gl_context
@@ -383,6 +466,47 @@ impl GlutinWindowContext {
 
     fn window(&self) -> &winit::window::Window {
         &self.window
+    }
+
+    /// Replace the window surface with a new one for the same window and
+    /// config, keeping the context (and with it every texture egui and mpv
+    /// uploaded).
+    ///
+    /// For presents that fail because the surface went bad - a monitor or
+    /// display-mode change, a remote-desktop switch - rather than the context.
+    /// The new surface is created before the old one is released, so a
+    /// failure leaves the window as it was; EGL may refuse a second surface
+    /// for one native window, in which case nothing changes and the caller
+    /// keeps retrying.
+    ///
+    /// # Errors
+    ///
+    /// glutin's text when the surface cannot be created or bound.
+    fn rebuild_surface(&mut self) -> Result<(), String> {
+        use glutin::config::GetGlConfig as _;
+        use glutin::context::PossiblyCurrentGlContext as _;
+        use glutin::display::GlDisplay as _;
+        let (width, height): (u32, u32) = self.window.inner_size().into();
+        let attributes =
+            glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new()
+                .build(
+                    self.window
+                        .window_handle()
+                        .map_err(|e| format!("failed to get window handle: {e}"))?
+                        .as_raw(),
+                    NonZeroU32::new(width).unwrap_or(NonZeroU32::MIN),
+                    NonZeroU32::new(height).unwrap_or(NonZeroU32::MIN),
+                );
+        let config = self.gl_context.config();
+        // SAFETY: the raw window handle belongs to `self.window`, which
+        // outlives the surface (field order, see the struct's doc comment).
+        let surface = unsafe { self.gl_display.create_window_surface(&config, &attributes) }
+            .map_err(|e| format!("failed to create a new window surface: {e}"))?;
+        self.gl_context
+            .make_current(&surface)
+            .map_err(|e| format!("failed to bind the new window surface: {e}"))?;
+        self.gl_surface = surface;
+        Ok(())
     }
 
     fn resize(&self, physical_size: winit::dpi::PhysicalSize<u32>) {
@@ -403,6 +527,111 @@ impl GlutinWindowContext {
         use glutin::display::GlDisplay as _;
         self.gl_display.get_proc_address(addr)
     }
+}
+
+/// The GL API a window context is created through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowGl {
+    /// The platform's own: EGL first on Linux, WGL on Windows, CGL on macOS.
+    Native,
+    /// ANGLE's EGL over Direct3D 11 - Windows only, opt-in through
+    /// `CHEWVY_GL=angle`, and only with ANGLE's DLLs next to the exe
+    /// ([`angle`]).
+    #[cfg(windows)]
+    Angle,
+}
+
+/// The platform default [`glutin_winit::ApiPreference`].
+fn native_api_preference() -> glutin_winit::ApiPreference {
+    #[cfg(target_os = "linux")]
+    {
+        glutin_winit::ApiPreference::PreferEgl
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        glutin_winit::ApiPreference::FallbackEgl
+    }
+}
+
+/// The window GL API to try first: the native one everywhere but on Windows
+/// with `CHEWVY_GL=angle` and ANGLE's DLLs in the app directory. Anything
+/// that rules ANGLE out is logged once, here.
+#[cfg(windows)]
+fn window_gl_request() -> WindowGl {
+    let value = std::env::var(angle::ENV).ok();
+    let (request, note) = angle::parse(value.as_deref());
+    if let Some(note) = note {
+        log::warn!("window host: {note}");
+    }
+    let exe = std::env::current_exe().ok();
+    let dir = exe.as_deref().and_then(std::path::Path::parent);
+    match angle::plan(request, dir, std::path::Path::is_file) {
+        angle::Plan::Native => WindowGl::Native,
+        angle::Plan::Angle => {
+            log::info!(
+                "window host: {}=angle - trying ANGLE's EGL first (experimental)",
+                angle::ENV
+            );
+            WindowGl::Angle
+        }
+        angle::Plan::NativeBecause(why) => {
+            log::warn!("window host: {why}");
+            WindowGl::Native
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn window_gl_request() -> WindowGl {
+    WindowGl::Native
+}
+
+/// Log what ANGLE's display offers mpv: whether `d3d11va` can be handed to
+/// the picture without a copy, or will fall back to `d3d11va-copy`.
+#[cfg(windows)]
+fn log_angle_display(egl: &glutin::api::egl::display::Display) {
+    use glutin::display::GetDisplayExtensions as _;
+    use glutin::display::GlDisplay as _;
+    let extensions = egl.extensions();
+    let missing = angle::missing_interop(|name| extensions.contains(name));
+    if missing.is_empty() {
+        log::info!(
+            "window host: ANGLE display ready ({}); mpv can use d3d11va without copying",
+            egl.version_string()
+        );
+    } else {
+        log::warn!(
+            "window host: ANGLE display ({}) lacks {}; mpv will decode with d3d11va-copy",
+            egl.version_string(),
+            missing.join(", ")
+        );
+    }
+}
+
+/// The desktop-GL context request of the window host, with `robustness`.
+///
+/// On Windows (WGL) an unversioned request yields a 1.1 context, which `glow`
+/// cannot load GL3+ entry points through, so GL 3.2 core is asked for
+/// explicitly. macOS (CGL) picks its own core profile when it chooses the
+/// pixel format, so the same request is accepted there. Linux keeps the
+/// unversioned request it has always used.
+fn desktop_attributes(
+    robustness: glutin::context::Robustness,
+    raw_window_handle: Option<winit::raw_window_handle::RawWindowHandle>,
+) -> glutin::context::ContextAttributes {
+    let builder = glutin::context::ContextAttributesBuilder::new().with_robustness(robustness);
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder
+        .with_context_api(glutin::context::ContextApi::OpenGl(Some(
+            // The same constant the startup message states as Chewvy's
+            // requirement, so message and request cannot drift apart.
+            glutin::context::Version::new(
+                crate::gl::support::GL_REQUEST.0,
+                crate::gl::support::GL_REQUEST.1,
+            ),
+        )))
+        .with_profile(glutin::context::GlProfile::Core);
+    builder.build(raw_window_handle)
 }
 
 /// User event carrying an egui repaint delay (as in the upstream example; this
@@ -479,7 +708,7 @@ impl HostProgress {
 /// The app UI drawn into the window each frame.
 pub type AppUi<'a> = Box<dyn FnMut(&mut egui::Ui) + 'a>;
 
-/// The host calls close while the window's GL context is still current.
+/// The host calls close after stopping the player and before destroying GL.
 pub(crate) trait WindowUi {
     fn draw(&mut self, root: &mut egui::Ui);
     fn close(&mut self);
@@ -490,9 +719,7 @@ impl WindowUi for AppUi<'_> {
         self(root);
     }
 
-    fn close(&mut self) {
-        crate::player::stop();
-    }
+    fn close(&mut self) {}
 }
 
 // egui-winit requests a repaint for every WM_WINDOWPOSCHANGED. Moving the
@@ -572,6 +799,14 @@ struct HostApp<'a> {
     ui: Option<Box<dyn WindowUi + 'a>>,
     /// Audit driver, only when `PLEX_APP_DRIVE` is set.
     driver: Option<super::drive::Driver>,
+    /// The window context's `glGetGraphicsResetStatus`, when it has one.
+    reset_probe: crate::gl::reset::ResetProbe,
+    /// Presents that failed in a row, and what to do about the next one.
+    swap_failures: crate::gl::reset::SwapFailures,
+    /// No frame is attempted before this, after a failed present.
+    swap_retry_at: Option<std::time::Instant>,
+    /// The last `WindowEvent::Occluded` (macOS, X11-less platforms that send it).
+    occluded: bool,
 }
 
 /// What the video mode owns beyond the window: the player context
@@ -637,6 +872,98 @@ impl<'a> HostApp<'a> {
             final_video_report: None,
             ui: None,
             driver: None,
+            reset_probe: crate::gl::reset::ResetProbe::default(),
+            swap_failures: crate::gl::reset::SwapFailures::default(),
+            swap_retry_at: None,
+            occluded: false,
+        }
+    }
+
+    /// `true` when the app window can be seen, so a frame is worth drawing.
+    /// Bounded smoke runs always draw: they count presented frames.
+    fn paintable(&self) -> bool {
+        if self.smoke_frames.is_some() {
+            return true;
+        }
+        let Some(gl_window) = self.gl_window.as_ref() else {
+            return false;
+        };
+        let window = gl_window.window();
+        let size = window.inner_size();
+        pacing::should_paint(
+            [size.width, size.height],
+            window.is_minimized(),
+            self.occluded,
+        )
+    }
+
+    /// `true` while the playing item is shown in mpv's own HDR window.
+    fn hdr_window_open() -> bool {
+        crate::player::with(|player| player.output().is_hdr_window()).unwrap_or(false)
+    }
+
+    /// Release the playing item while this window's GL context is current, so
+    /// `mpv_render_context_free` runs against the context it rendered with
+    /// and before that context is destroyed. Left to the player's thread-local
+    /// destructor it ran after the context was gone, which crashed or hung
+    /// the exit on Windows.
+    fn stop_player(&self) {
+        if let Some(gl_window) = self.gl_window.as_ref() {
+            if let Err(err) = gl_window.bind() {
+                log::debug!("window host: could not bind the gl context to stop the player: {err}");
+            }
+        }
+        // The core's destroy is waited for too (bounded), so the process does
+        // not exit in the middle of libmpv's own shutdown.
+        crate::player::shutdown(std::time::Duration::from_secs(2));
+    }
+
+    /// A present failed: retry with back-off (recreating the surface once),
+    /// or, when the context is lost or nothing presents for a while, stop
+    /// playback, tell the user and close. Never ends the run silently.
+    fn swap_failed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop, err: &str) {
+        use crate::gl::reset::{ResetStatus, SwapVerdict};
+        let status = self.reset_probe.status();
+        let now = std::time::Instant::now();
+        match self.swap_failures.failed(now, status) {
+            SwapVerdict::Retry {
+                retry_in,
+                rebuild_surface,
+            } => {
+                let count = self.swap_failures.consecutive();
+                if count == 1 || count.is_multiple_of(20) {
+                    log::warn!(
+                        "window host: swap_buffers failed ({count} in a row), retrying in {} ms: {err}",
+                        retry_in.as_millis()
+                    );
+                }
+                if rebuild_surface {
+                    if let Some(gl_window) = self.gl_window.as_mut() {
+                        match gl_window.rebuild_surface() {
+                            Ok(()) => log::info!("window host: recreated the window surface"),
+                            Err(why) => log::warn!("window host: {why}"),
+                        }
+                    }
+                }
+                let at = now.checked_add(retry_in);
+                self.swap_retry_at = at;
+                if let Some(at) = at {
+                    event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(at));
+                }
+            }
+            SwapVerdict::GiveUp => {
+                let why = match status {
+                    ResetStatus::Lost { cause } => {
+                        format!("the GPU was reset ({cause} context reset); swap_buffers: {err}")
+                    }
+                    ResetStatus::None => format!(
+                        "frames could not be presented ({} failures in a row); swap_buffers: {err}",
+                        self.swap_failures.consecutive()
+                    ),
+                };
+                self.stop_player();
+                self.fail_graphics(event_loop, &crate::gl::reset::lost_graphics_text(&why));
+            }
         }
     }
 
@@ -714,6 +1041,24 @@ impl<'a> HostApp<'a> {
     /// One frame: clear, draw (one egui label via `egui_glow`), swap buffers,
     /// then decide whether the event loop keeps going (upstream `redraw` closure).
     fn redraw(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        use winit::event_loop::ControlFlow;
+        // Backing off after a failed present: a repaint request in between
+        // must not turn the retry into a full-rate loop of failures.
+        if let Some(at) = self.swap_retry_at {
+            if std::time::Instant::now() < at {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+                return;
+            }
+            self.swap_retry_at = None;
+        }
+        // Minimised or fully hidden: no paint, no present, no continuous
+        // redraw. The app's logic keeps running through `about_to_wait`'s
+        // undrawn-frame grace, and the restore (`Resized`/`Occluded`) asks
+        // for the next frame.
+        if !self.paintable() {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         if !self.run_ui(true) {
             event_loop.exit();
             return;
@@ -773,11 +1118,17 @@ impl<'a> HostApp<'a> {
             // is never asked for one.
             gl_window.window().pre_present_notify();
             if let Err(err) = gl_window.swap_buffers() {
-                self.failure = Some(Box::from(format!("swap_buffers failed: {err}")));
-                event_loop.exit();
+                self.swap_failed(event_loop, &err.to_string());
                 return;
             }
         }
+        // A context lost without the present itself failing (WGL often
+        // still "swaps" a lost context) is caught here.
+        if let crate::gl::reset::ResetStatus::Lost { .. } = self.reset_probe.status() {
+            self.swap_failed(event_loop, "the GL context reported a reset");
+            return;
+        }
+        self.swap_failures.succeeded();
 
         self.frames_painted = self.progress.present();
 
@@ -787,21 +1138,19 @@ impl<'a> HostApp<'a> {
                     event_loop.exit();
                 } else {
                     window.request_redraw();
-                    event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+                    event_loop.set_control_flow(ControlFlow::Poll);
                 }
             }
             None => {
                 if self.repaint_delay.is_zero() || self.driver.is_some() {
                     window.request_redraw();
-                    event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+                    event_loop.set_control_flow(ControlFlow::Poll);
                 } else if let Some(repaint_after_instant) =
                     std::time::Instant::now().checked_add(self.repaint_delay)
                 {
-                    event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                        repaint_after_instant,
-                    ));
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(repaint_after_instant));
                 } else {
-                    event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+                    event_loop.set_control_flow(ControlFlow::Wait);
                 }
             }
         }
@@ -1082,8 +1431,13 @@ impl winit::application::ApplicationHandler<UserEvent> for HostApp<'_> {
                             log::debug!("cannot send repaint user event: {err}");
                         }
                     });
+                self.reset_probe = crate::gl::reset::ResetProbe::resolve(&gl, |name| {
+                    gl_window.get_proc_address(name)
+                });
                 log::info!(
-                    "window host: window created (glutin surface + egui_glow painter ready)"
+                    "window host: window created (glutin surface + egui_glow painter ready, GPU reset \
+                     reporting {})",
+                    if self.reset_probe.available() { "available" } else { "unavailable" }
                 );
                 self.gl_window = Some(gl_window);
                 self.gl = Some(gl);
@@ -1112,9 +1466,23 @@ impl winit::application::ApplicationHandler<UserEvent> for HostApp<'_> {
     ) {
         use winit::event::WindowEvent;
 
-        if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
+        if matches!(event, WindowEvent::CloseRequested) {
+            // Share the bounded shutdown in exiting with the title-bar X.
+            // Waiting here too would double the timeout on a stalled core.
             event_loop.exit();
             return;
+        }
+        if matches!(event, WindowEvent::Destroyed) {
+            event_loop.exit();
+            return;
+        }
+        if let WindowEvent::Occluded(occluded) = event {
+            self.occluded = occluded;
+            if !occluded {
+                if let Some(gl_window) = self.gl_window.as_ref() {
+                    gl_window.window().request_redraw();
+                }
+            }
         }
 
         #[cfg(windows)]
@@ -1140,7 +1508,14 @@ impl winit::application::ApplicationHandler<UserEvent> for HostApp<'_> {
 
         if let WindowEvent::Resized(physical_size) = &event {
             match self.gl_window.as_mut() {
-                Some(gl_window) => gl_window.resize(*physical_size),
+                // A minimised window reports 0x0 (Windows): nothing is drawn
+                // at that size, so the surface keeps its last real size and
+                // the restore's own `Resized` both resizes and redraws.
+                Some(_) if physical_size.width == 0 || physical_size.height == 0 => {}
+                Some(gl_window) => {
+                    gl_window.resize(*physical_size);
+                    gl_window.window().request_redraw();
+                }
                 // A video run keeps its window context in the sink, so that is
                 // where a resize lands instead.
                 #[cfg(target_os = "linux")]
@@ -1169,11 +1544,14 @@ impl winit::application::ApplicationHandler<UserEvent> for HostApp<'_> {
     fn user_event(&mut self, event_loop: &winit::event_loop::ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Redraw(delay) => {
+                let delay = pacing::repaint_delay(delay, Self::hdr_window_open());
                 self.repaint_delay = delay;
                 self.repaint_due = std::time::Instant::now().checked_add(delay);
                 // A request from another thread (a new video frame, a loaded
-                // poster) must wake the loop now, not at the next idle deadline.
-                if delay.is_zero() {
+                // poster) must wake the loop now, not at the next idle deadline
+                // - unless the window is hidden, where the undrawn-frame grace
+                // in `about_to_wait` runs the app's logic instead.
+                if delay.is_zero() && self.paintable() {
                     if let Some(gl_window) = self.gl_window.as_mut() {
                         gl_window.window().request_redraw();
                     }
@@ -1234,8 +1612,9 @@ impl winit::application::ApplicationHandler<UserEvent> for HostApp<'_> {
     /// objects, and is idempotent), then the `glow` loader, then unbind the
     /// context, then EGL surface -> context -> display -> winit window.
     fn exiting(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop) {
-        // Both the title-bar X and native close reach this point. Never
-        // leave the embedded renderer to thread-local destruction after GL.
+        // The player first, while the painter, the context and the window all
+        // still exist (see [`Self::stop_player`]).
+        self.stop_player();
         if let Some(mut ui) = self.ui.take() {
             ui.close();
         }
@@ -1295,12 +1674,31 @@ fn create_display(
     smoke_frames: Option<u32>,
     player_frame: Option<[u32; 2]>,
 ) -> Result<(GlutinWindowContext, glow::Context), Box<dyn Error>> {
-    let glutin_window_context = GlutinWindowContext::new(
+    let gl_api = window_gl_request();
+    let created = GlutinWindowContext::new(
         event_loop,
         title,
         swap_interval_policy(smoke_frames),
         player_frame,
-    )?;
+        gl_api,
+    );
+    // ANGLE is experimental: whatever stops it, the native context is the
+    // answer, in a fresh window (the failed attempt's window is dropped).
+    #[cfg(windows)]
+    let created = match created {
+        Err(err) if gl_api == WindowGl::Angle => {
+            log::warn!("window host: ANGLE failed ({err}); using the native OpenGL context");
+            GlutinWindowContext::new(
+                event_loop,
+                title,
+                swap_interval_policy(smoke_frames),
+                player_frame,
+                WindowGl::Native,
+            )
+        }
+        other => other,
+    };
+    let glutin_window_context = created?;
     // `glow` panics here when the driver gives it nothing to work with: it reads
     // `GL_VERSION` from the context made current by `GlutinWindowContext::new`
     // and panics if the answer is null, then parses that answer with `unwrap`.

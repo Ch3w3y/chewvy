@@ -53,9 +53,17 @@ $env:MPV_DIR = "$PWD\mpv"
 cargo build --release --locked -p plex-app
 ```
 
-The build script reads the API version from `$MPV_DIR\include\mpv\client.h`
-and links `-lmpv`, which resolves `libmpv.dll.a` with MinGW and `mpv.lib` with
-MSVC. `libmpv-2.dll` must be next to `chewvy.exe` or on `PATH` at run time.
+The build script reads the API version from `$MPV_DIR\include\mpv\client.h`.
+On Windows nothing links against libmpv: Chewvy loads `libmpv-2.dll` when it
+starts, searching only its own folder and `System32` (never the current
+directory or `PATH`), so no import library (`libmpv.dll.a` / `mpv.lib`) is
+needed. `CHEWVY_LIBMPV` may name an absolute path to a different DLL.
+
+`libmpv-2.dll` must be next to `chewvy.exe` at run time (and next to the test
+executables in `target\debug\deps` for `cargo test`), together with
+`vulkan-1.dll` in `System32`, which a graphics driver installs.
+`.github/workflows/windows.yml` does exactly this on a GitHub-hosted runner;
+see `docs/PACKAGING.md`, "Windows tests in CI".
 The release packages are cross-built from Linux instead; see
 `docs/PACKAGING.md`.
 

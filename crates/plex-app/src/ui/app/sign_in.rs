@@ -115,7 +115,16 @@ impl Ui {
             None => return,
         };
         let screen = ctx.content_rect();
-        let page = Rect::from_min_max(pos2(crate::ui::rail::WIDTH, screen.min.y), screen.max);
+        // Inside the TV layout's safe area, and beside the rail at whatever
+        // width it was drawn this frame.
+        let safe = crate::ui::theme::layout::safe_area(
+            screen,
+            crate::ui::theme::layout::density(ctx).overscan(),
+        );
+        let page = Rect::from_min_max(
+            pos2(screen.min.x + crate::ui::rail::drawn_width(ctx), safe.min.y),
+            safe.max,
+        );
         egui::Area::new(egui::Id::new("status-toast"))
             .order(egui::Order::Foreground)
             .interactable(false)

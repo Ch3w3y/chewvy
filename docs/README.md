@@ -40,6 +40,7 @@ These record what the code relies on, with sources and open questions.
 | Page | What it covers |
 |---|---|
 | [Mobile port plan](MOBILE_PORT.md) | A plan for Android and iOS. No work on it has started. |
+| [UI review](UI_REVIEW.md) | The interface across window sizes and scale factors, and a television layout |
 
 ## Screenshots and the website
 

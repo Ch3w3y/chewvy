@@ -4,8 +4,10 @@
 
 use egui::{Frame, Margin};
 
+use crate::player::options::{Decoding, VideoQuality};
 use crate::ui::controls::{self, Button, Kind};
 use crate::ui::rail::Entry;
+use crate::ui::theme::layout::Class;
 use crate::ui::{brand, chips, glass, settings, theme};
 
 use super::Ui;
@@ -24,16 +26,17 @@ impl Ui {
             .id_salt("settings-page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_max_width(COLUMN);
-                crate::ui::legible::label(ui, egui::RichText::new("Settings").heading());
-                self.sources_section(ui);
-                self.playback_section(ui);
-                self.hdr_section(ui);
-                self.interface_section(ui);
-                self.background_section(ui);
-                self.updates_section(ui);
-                about_section(ui);
-                ui.add_space(theme::GAP);
+                column(ui, |ui| {
+                    crate::ui::legible::label(ui, egui::RichText::new("Settings").heading());
+                    self.sources_section(ui);
+                    self.playback_section(ui);
+                    self.hdr_section(ui);
+                    self.interface_section(ui);
+                    self.background_section(ui);
+                    self.updates_section(ui);
+                    about_section(ui);
+                    ui.add_space(theme::GAP);
+                });
             });
     }
 
@@ -104,36 +107,181 @@ impl Ui {
             ) {
                 self.set_settings(|stored| stored.progress_sync = !sync);
             }
-            let hw = self.settings.hardware_decoding;
-            if setting_row(
+            ui.add_space(theme::SPACING_BASE);
+            let decoding = self.settings.decoding;
+            if let Some(chosen) = choice(
                 ui,
-                "Hardware decoding",
-                "Prefer hardware decoding where it is available",
-                hw,
+                "Decoding",
+                &Decoding::ALL,
+                decoding,
+                Decoding::label,
+                Decoding::note,
             ) {
-                self.set_settings(|stored| stored.hardware_decoding = !hw);
+                self.set_settings(|stored| stored.decoding = chosen);
             }
+            ui.add_space(theme::SPACING_BASE);
+            let quality = self.settings.video_quality;
+            if let Some(chosen) = choice(
+                ui,
+                "Video quality",
+                &VideoQuality::ALL,
+                quality,
+                VideoQuality::label,
+                VideoQuality::note,
+            ) {
+                self.set_settings(|stored| stored.video_quality = chosen);
+            }
+            ui.label(
+                theme::secondary("Decoding and video quality apply from the next video you start.")
+                    .size(theme::CAPTION_SIZE),
+            );
         });
     }
 
-    /// How wide the library grid lays its posters out — the setting the browsing
-    /// screens read.
+    /// How large everything is drawn, the layout for a desk or a television,
+    /// and how wide the library grid lays its posters out.
     fn interface_section(&mut self, ui: &mut egui::Ui) {
         section_panel(ui, "Interface", |ui| {
+            let size = self.settings.interface_size;
+            if let Some(chosen) = chip_row_titled(
+                ui,
+                "Interface size",
+                &settings::InterfaceSize::ALL,
+                size,
+                settings::InterfaceSize::label,
+            ) {
+                self.set_settings(|stored| stored.interface_size = chosen);
+            }
+            ui.label(
+                theme::secondary(
+                    "Over your system's own scale. Ctrl + plus, Ctrl + minus and Ctrl + 0 \
+                     change it on any screen.",
+                )
+                .size(theme::CAPTION_SIZE),
+            );
+            ui.add_space(theme::SPACING_BASE);
+            let layout = self.layout;
+            if let Some(chosen) = choice(
+                ui,
+                "Layout",
+                &settings::Layout::ALL,
+                layout,
+                settings::Layout::label,
+                settings::Layout::note,
+            ) {
+                self.choose_layout(ui.ctx(), chosen);
+            }
+            if self.layout_source != super::shell_layout::Source::Stored {
+                ui.label(
+                    theme::secondary(format!(
+                        "This run started in the {} layout from {}.",
+                        self.layout.label(),
+                        match self.layout_source {
+                            super::shell_layout::Source::Flag => "--tv",
+                            _ => super::shell_layout::ENV,
+                        }
+                    ))
+                    .size(theme::CAPTION_SIZE),
+                );
+            }
+            if self.layout == settings::Layout::Tv
+                && Button::new(Kind::Secondary, "Quit Chewvy")
+                    .hint("Close the app; the TV layout has no window buttons")
+                    .show(ui)
+                    .clicked()
+            {
+                crate::ui::chrome::request_quit();
+            }
+            ui.add_space(theme::SPACING_BASE);
             ui.label(theme::secondary("Poster size"));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = chips::GAP;
-                for size in settings::PosterSize::ALL {
-                    let chosen = self.settings.poster_size == size;
-                    let chip = chips::slot(ui, size.label());
-                    chips::paint(ui, &chip, size.label(), chosen, false);
-                    if chip.response.clicked() && !chosen {
-                        self.set_settings(|settings| settings.poster_size = size);
-                    }
-                }
-            });
+            let current = self.settings.poster_size;
+            if let Some(size) = chip_row(
+                ui,
+                &settings::PosterSize::ALL,
+                current,
+                settings::PosterSize::label,
+            ) {
+                self.set_settings(|settings| settings.poster_size = size);
+            }
         });
     }
+}
+
+/// One row of chips, the `current` one lit; answers the chip clicked when it
+/// is not already the current one.
+fn chip_row<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    all: &[T],
+    current: T,
+    label: fn(T) -> &'static str,
+) -> Option<T> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = chips::GAP;
+        for &option in all {
+            let chosen = option == current;
+            let chip = chips::slot(ui, label(option));
+            chips::paint(ui, &chip, label(option), chosen, false);
+            if chip.response.clicked() && !chosen {
+                picked = Some(option);
+            }
+        }
+    });
+    picked
+}
+
+/// [`chip_row`] under a title.
+fn chip_row_titled<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    title: &str,
+    all: &[T],
+    current: T,
+    label: fn(T) -> &'static str,
+) -> Option<T> {
+    ui.label(theme::secondary(title));
+    chip_row(ui, all, current, label)
+}
+
+/// A column of [`COLUMN`] points for a page of sections, at the page's left
+/// edge, or centred in it in a wide window, where a column at the left left
+/// more than half the window empty beside it.
+pub(super) fn column<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let room = ui.available_width();
+    let width = COLUMN.min(room);
+    let wide = Class::of(ui.ctx().content_rect().width()) == Class::Wide;
+    let left = if wide {
+        ((room - width) / 2.0).max(0.0)
+    } else {
+        0.0
+    };
+    let spacing = ui.spacing().item_spacing;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(left);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = spacing;
+            ui.set_width(width);
+            contents(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// A titled choice of a few options with the current one's trade-off written
+/// under it, so what a choice costs is read before it is made.
+fn choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    title: &str,
+    all: &[T],
+    current: T,
+    label: fn(T) -> &'static str,
+    note: fn(T) -> &'static str,
+) -> Option<T> {
+    ui.label(theme::secondary(title));
+    let picked = chip_row(ui, all, current, label);
+    ui.label(theme::secondary(note(picked.unwrap_or(current))).size(theme::CAPTION_SIZE));
+    picked
 }
 
 /// What this build is, whose it is not, and the attribution its bundled

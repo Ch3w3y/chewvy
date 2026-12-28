@@ -18,8 +18,7 @@ use plex_core::progress::{PlayState, ProgressUpdate};
 use plex_core::resources::ServerResource;
 use plex_core::secret::{SecretString, REDACTED};
 use plex_core::tokens::{
-    delete_plex_token, load_plex_token, open_store, save_plex_token, Consent, StorePaths, TokenKey,
-    TokenStore,
+    delete_plex_token, load_plex_token, save_plex_token, StorePaths, TokenKey, TokenStore,
 };
 
 use crate::add_source::{self, AddFailure, DiscoveredServer, ValidatedServer};
@@ -100,10 +99,12 @@ pub(crate) enum Cmd {
     /// End a server stream session the player has left. `None` for a file the
     /// server is only storing, where there is no server-side session to close.
     StopStream(Option<String>),
-    /// Where a Jellyfin item stands, reported against the session `Cmd::Play`
-    /// opened. The first report of an item tells the server it started; the ones
-    /// after it tell the server where it is.
-    JellyfinProgress {
+    /// Where the playing item stands, from the window's player (which owns the
+    /// position). For a Jellyfin item it is reported against the session
+    /// `Cmd::Play` opened: the first report tells the server it started, the
+    /// ones after it where it is. For a Plex item it is a timeline report, and
+    /// the position the stopped report closes the item at.
+    Progress {
         /// Milliseconds into the item.
         time_ms: u64,
         /// Whether the player is paused, as its own play state said.
@@ -113,9 +114,8 @@ pub(crate) enum Cmd {
         enabled: bool,
     },
     /// One playback-position report (`plex_core::progress::report_timeline`).
-    /// Today the worker sends these to itself - at play start and when a stream
-    /// session ends - because the window does not track a position yet; the
-    /// player will when the UI is wired to it.
+    /// The worker sends these to itself: at play start, on each
+    /// [`Cmd::Progress`] for a Plex item, and when its stream session ends.
     Timeline {
         rating_key: String,
         /// The item's library path, sent as the optional `key` when known.
@@ -360,6 +360,13 @@ pub(crate) enum Ev {
     /// No Plex account is linked and none is being linked: the window decides
     /// between the first-run choice and the Jellyfin servers already on file.
     NoPlex,
+    /// The worker panicked and is starting again: what it sends until
+    /// [`Ev::WorkerReady`] is its start-up all over again, which the window
+    /// takes in without leaving the screen the user is on.
+    WorkerRestarted,
+    /// The worker finished starting (every start, the first included) and
+    /// answers commands from here on.
+    WorkerReady,
 }
 
 /// The window's context, once its first frame has run.
@@ -404,7 +411,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .spawn(move || {
             // The worker sends some commands to itself, on the same channel the
             // window uses.
-            worker(&cmd_rx, &worker_ev, &self_cmd)
+            supervised_worker(&cmd_rx, &worker_ev, &self_cmd);
         })?;
     let quit = cmd_tx.clone();
     let shown = run_window_ui(Box::new(app::Ui::new(cmd_tx, ev_rx)));
@@ -502,10 +509,81 @@ pub fn capture(path: &str, query: &str) -> Result<(), String> {
 
 // ------------------------------------------------------------------ worker
 
-fn worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
+/// Worker restarts allowed per [`RESTART_WINDOW`] before it is given up on.
+const MAX_RESTARTS: usize = 3;
+/// See [`MAX_RESTARTS`].
+const RESTART_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// Set once the worker has been given up on; the window then says so.
+static WORKER_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the worker thread stopped for good (it kept panicking). The window
+/// also notices a closed channel; this covers the case where something else
+/// still holds a sender.
+pub(crate) fn worker_stopped() -> bool {
+    WORKER_STOPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`worker`] under [`crate::diag::supervise`]: a panic (already logged with
+/// its backtrace by the panic hook) is reported to the window and the worker
+/// starts again from its stored state; commands queued meanwhile are kept.
+/// A worker that keeps panicking is given up on, and the window shows that a
+/// restart of the app is needed instead of waiting forever.
+fn supervised_worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
+    let mut budget = crate::diag::RestartBudget::new(MAX_RESTARTS, RESTART_WINDOW);
+    // Outlives each run of the body, so a restart keeps reporting the item
+    // that is playing and opens items at the quality last chosen.
+    let mut carried = Carried::default();
+    let ended = crate::diag::supervise(
+        &mut budget,
+        || worker(cmds, ev, out, &mut carried),
+        |message, again| {
+            log::error!("worker: panicked ({message}); restarting: {again}");
+            if again {
+                // Sent before the restarted body's first answer, on the same
+                // channel, so the window knows what follows is a start-up.
+                let _ = ev.send(Ev::WorkerRestarted);
+                let _ = ev.send(Ev::Error(
+                    "Something went wrong in the background and it was restarted. \
+                     If this keeps happening, please report it with the log file."
+                        .into(),
+                ));
+            }
+        },
+    );
+    if ended == crate::diag::Ended::GaveUp {
+        WORKER_STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+        wake();
+    }
+}
+
+/// What a worker restart keeps: the window's choices and the playback the
+/// worker reports for it. Everything else (the connections, the account's
+/// servers, the source registry) is rebuilt from what is stored. These are
+/// plain values each command replaces whole, so a panic cannot leave one half
+/// written.
+#[derive(Default)]
+struct Carried {
+    /// The quality later plays open at (`Cmd::Quality`).
+    quality: usize,
+    /// The progress setting the window last stated.
+    progress_reporting: bool,
+    /// The Plex item being reported.
+    playing: Option<Playing>,
+    /// The Jellyfin item being reported.
+    jellyfin_playing: Option<JfPlaying>,
+}
+
+fn worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>, carried: &mut Carried) {
     let send = |e: Ev| {
         let _ = ev.send(e);
     };
+    let Carried {
+        quality,
+        progress_reporting,
+        playing,
+        jellyfin_playing,
+    } = carried;
     let mut client = match LiveClient::new(&default_identity_path(), env!("CARGO_PKG_VERSION")) {
         Ok(c) => c,
         Err(e) => {
@@ -516,14 +594,9 @@ fn worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
     };
     let store = token_store();
     let mut servers: Vec<ServerResource> = Vec::new();
-    let mut quality = 0;
-    // Playback position is opt-in and off by default (`plex_core::progress`);
-    // nothing turns it on until the UI offers it, so the default means the
-    // progress commands below answer without touching a connection.
-    let mut progress_reporting = false;
-    let mut playing: Option<Playing> = None;
-    // The same, for the source whose session the app has to name itself.
-    let mut jellyfin_playing: Option<JfPlaying> = None;
+    // Playback position is opt-in and off by default (`plex_core::progress`):
+    // `carried.progress_reporting` stays false until the window says otherwise,
+    // so the progress commands below answer without touching a connection.
 
     let stored = store.as_ref().and_then(|s| {
         load_plex_token(&**s, plex_token_key().as_ref())
@@ -557,6 +630,7 @@ fn worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
         // Signing in to Plex is the user's choice, not the app's first move.
         None => send(Ev::NoPlex),
     }
+    send(Ev::WorkerReady);
 
     loop {
         // A code on screen is asked about between commands, so the window
@@ -714,13 +788,13 @@ fn worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
                 wakeup,
             } => {
                 let fell_back = step.is_some();
-                let quality = step.unwrap_or(quality);
+                let quality = step.unwrap_or(*quality);
                 if source::split(&rating_key).0.server_id().is_some() {
                     // A Jellyfin row plays the file the server says this client
                     // can take. The session it opens is the app's own, so the
                     // resolve step's answer is what later reports name.
                     let at = (quality, fell_back);
-                    jellyfin_playing =
+                    *jellyfin_playing =
                         start_jellyfin(&jellyfin, &rating_key, &title, start, at, &send);
                 } else if let Some(tracked) = start_playback(
                     &mut client,
@@ -728,15 +802,15 @@ fn worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
                     title,
                     start,
                     (quality, fell_back),
-                    progress_reporting,
+                    *progress_reporting,
                     ev,
                 ) {
                     let _ = out.send(tracked.timeline(PlayState::Playing));
-                    playing = Some(tracked);
+                    *playing = Some(tracked);
                 }
                 wakeup.request_repaint();
             }
-            Cmd::Quality(index) => quality = index,
+            Cmd::Quality(index) => *quality = index,
             Cmd::StopStream(session) => {
                 // A Jellyfin session the server never heard of — the switch was
                 // off the whole time — has no report to close, only an encode.
@@ -749,17 +823,29 @@ fn worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
                     client.stop_stream(&session);
                 }
                 // The server keeps an item on "Continue Watching" until it is
-                // told playback stopped, so the report that closes a session is
-                // sent even though the window does not track a position yet.
+                // told playback stopped, at the last position the window sent.
                 if let Some(tracked) = playing.take() {
                     let _ = out.send(tracked.timeline(PlayState::Stopped));
                 }
             }
-            Cmd::JellyfinProgress {
+            Cmd::Progress {
                 time_ms,
                 paused,
                 enabled,
             } => {
+                *progress_reporting = enabled;
+                // A Plex item: the position its stopped report closes it at,
+                // and a timeline report now (which only goes out opted in).
+                if let Some(tracked) = playing.as_mut() {
+                    tracked.time_ms = time_ms;
+                    tracked.enabled = enabled;
+                    let state = if paused {
+                        PlayState::Paused
+                    } else {
+                        PlayState::Playing
+                    };
+                    let _ = out.send(tracked.timeline(state));
+                }
                 // Reporting is opt-in and off by default, and the playing screen
                 // ticks whatever is in front of it, so a position with no
                 // Jellyfin item behind it is a no-op rather than an error.
@@ -790,7 +876,7 @@ fn worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
                 duration_ms,
                 enabled,
             } => {
-                progress_reporting = enabled;
+                *progress_reporting = enabled;
                 // A position of 0 is a real position: it is how a restarted item
                 // clears its resume point, so it is sent rather than omitted.
                 let mut update = ProgressUpdate::new(&rating_key, state)
@@ -824,7 +910,7 @@ fn worker(cmds: &Receiver<Cmd>, ev: &Sender<Ev>, out: &Sender<Cmd>) {
                 }
                 desk.sync_plex(store.as_deref(), None, ev);
                 servers.clear();
-                playing = None;
+                *playing = None;
                 plex = false;
                 pairing = None;
                 groups.plex_account(None, ev);
@@ -1056,12 +1142,16 @@ fn plex_account_id() -> Option<String> {
         .and_then(|paths| connect::read_plex_account(&paths.config_dir))
 }
 
+/// The token store for this machine: Credential Manager on Windows, the Secret
+/// Service on Linux, else the owner-only plaintext file with the consent the
+/// app implies by signing in and discloses on the Sources screen (see
+/// [`crate::keystore`]).
 fn token_store() -> Option<Box<dyn TokenStore>> {
     let paths = StorePaths::resolve().ok()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-    open_store(&paths, Consent::granted(), now).ok()
+    crate::keystore::open_token_store(&paths, now).ok()
 }
 
 /// The Plex token slot, keyed by the remembered plex.tv account uuid — or

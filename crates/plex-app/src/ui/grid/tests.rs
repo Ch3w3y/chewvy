@@ -601,3 +601,60 @@ fn a_title_too_long_for_two_lines_is_elided_on_the_second() {
     let (one, elided, _) = caption_lines("Dune", 1.5);
     assert_eq!((one, elided), (vec!["Dune".to_owned()], false));
 }
+
+#[test]
+fn an_arrow_at_the_grids_edge_leaves_it_or_stays() {
+    use super::{arrow_move, Move};
+    // 7 cards in 3 columns: rows 0-2, 3-5 and a last row holding card 6.
+    let go = |at, arrow, tv| arrow_move(3, 7, Some(at), arrow, tv);
+    // Inside the grid the rule is `move_focus`.
+    assert_eq!(go(1, Arrow::Right, false), Move::To(2));
+    assert_eq!(go(4, Arrow::Up, false), Move::To(1));
+    assert_eq!(go(3, Arrow::Down, false), Move::To(6));
+    // Up from the first row leaves for the chips.
+    assert_eq!(go(1, Arrow::Up, false), Move::Leave(Arrow::Up));
+    // Down where the short last row has no card below goes to its last card.
+    assert_eq!(go(4, Arrow::Down, false), Move::To(6));
+    assert_eq!(go(5, Arrow::Down, true), Move::To(6));
+    // The last row and the last card are walls: the selection is kept.
+    assert_eq!(go(6, Arrow::Down, false), Move::Stay);
+    assert_eq!(go(6, Arrow::Right, false), Move::Stay);
+    // Left at the first column wraps at a desk, as it always has...
+    assert_eq!(go(3, Arrow::Left, false), Move::To(2));
+    assert_eq!(go(0, Arrow::Left, false), Move::Stay);
+    // ...and leaves for the rail in a ten-foot layout, from any row.
+    assert_eq!(go(3, Arrow::Left, true), Move::Leave(Arrow::Left));
+    assert_eq!(go(0, Arrow::Left, true), Move::Leave(Arrow::Left));
+    assert_eq!(go(4, Arrow::Left, true), Move::To(3));
+}
+
+#[test]
+fn the_first_arrow_selects_the_first_card() {
+    use super::{arrow_move, Move};
+    for arrow in [Arrow::Left, Arrow::Right, Arrow::Up, Arrow::Down] {
+        assert_eq!(arrow_move(3, 7, None, arrow, true), Move::To(0));
+        assert_eq!(arrow_move(3, 0, None, arrow, true), Move::Stay);
+        // A selection past the end (the list shrank) starts again.
+        assert_eq!(arrow_move(3, 7, Some(40), arrow, false), Move::To(0));
+    }
+}
+
+#[test]
+fn home_end_and_the_page_keys_move_through_a_long_grid() {
+    use super::{page_move, PageKey};
+    // 20 cards in 4 columns: five rows; a page is two rows.
+    let go = |at, key| page_move(4, 20, Some(at), key, 2);
+    assert_eq!(go(9, PageKey::Home), Some(0));
+    assert_eq!(go(9, PageKey::End), Some(19));
+    assert_eq!(go(1, PageKey::Down), Some(9));
+    assert_eq!(go(9, PageKey::Up), Some(1));
+    // A page past either end stops in the same column of the end row.
+    assert_eq!(go(13, PageKey::Down), Some(17));
+    assert_eq!(go(5, PageKey::Up), Some(1));
+    assert_eq!(go(1, PageKey::Up), Some(1));
+    // A short last row with no card in that column: the last card.
+    assert_eq!(page_move(4, 18, Some(11), PageKey::Down, 2), Some(17));
+    // Nothing selected starts from the first card; an empty grid has none.
+    assert_eq!(page_move(4, 20, None, PageKey::Down, 2), Some(8));
+    assert_eq!(page_move(4, 0, None, PageKey::End, 2), None);
+}

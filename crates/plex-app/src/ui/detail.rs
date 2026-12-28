@@ -81,6 +81,10 @@ pub struct Page {
     /// A show's next-up episode, fixed from the season the page opened on, so
     /// browsing other seasons never changes what the hero's Play continues.
     pub next_up: Option<Item>,
+    /// The season in view answered with no episodes. Without this an empty
+    /// season and one still being read look the same, and the page would
+    /// draw its loading rows (and repaint for them) for as long as it is open.
+    pub season_empty: bool,
 }
 
 impl Page {
@@ -103,16 +107,18 @@ impl Page {
             episodes,
             season_key,
             next_up,
+            season_empty: false,
         }
     }
 
     /// The rating key whose `/children` answer this page is still waiting for:
     /// the season a show page opens on, or a season page's own key when it has
     /// no episodes. Nothing once the page lists episodes, so a page that has
-    /// been read is never read again.
+    /// been read is never read again; the same once the season answered with
+    /// no episodes at all.
     #[must_use]
     pub fn pending(&self) -> Option<&str> {
-        if !self.episodes.is_empty() {
+        if !self.episodes.is_empty() || self.season_empty {
             return None;
         }
         match self.item.kind.as_deref() {
@@ -127,6 +133,7 @@ impl Page {
     pub fn select_season(&mut self, rating_key: &str) {
         self.season_key = Some(rating_key.to_owned());
         self.episodes.clear();
+        self.season_empty = false;
     }
 
     /// File one `/children` answer: seasons with their show, episodes with the
@@ -137,12 +144,16 @@ impl Page {
         if !listed_episodes.is_empty() {
             self.season_key = Some(rating_key.to_owned());
             self.episodes = listed_episodes.into_iter().cloned().collect();
+            self.season_empty = false;
             // The first season filed is the one the page opened on.
             if self.next_up.is_none() {
                 self.next_up = next_episode(&self.episodes).cloned();
             }
         } else if !listed_seasons.is_empty() {
             self.seasons = listed_seasons.into_iter().cloned().collect();
+        } else if self.season_key.as_deref() == Some(rating_key) {
+            // The season in view was read and holds nothing.
+            self.season_empty = true;
         }
     }
 }

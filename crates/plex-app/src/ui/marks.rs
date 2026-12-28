@@ -274,20 +274,72 @@ fn render(
     Some(out)
 }
 
+/// Rasterised marks kept at once. A screen draws a few dozen (logo, height)
+/// pairs; a display-scale change or a resized window asks for new heights,
+/// and without a bound every height ever drawn would stay on the GPU.
+const CACHED_MARKS: usize = 128;
+
+/// A map that holds at most `cap` entries and forgets the least recently
+/// used one to make room.
+struct Bounded<K, V> {
+    cap: usize,
+    clock: u64,
+    entries: HashMap<K, (V, u64)>,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V: Clone> Bounded<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    /// The value under `key`, now the most recently used.
+    fn get(&mut self, key: &K) -> Option<V> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(key).map(|(value, used)| {
+            *used = clock;
+            value.clone()
+        })
+    }
+
+    /// Hold `value` under `key`, first dropping the least recently used entry
+    /// when the map is full.
+    fn insert(&mut self, key: K, value: V) {
+        if self.entries.len() >= self.cap && !self.entries.contains_key(&key) {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.clock += 1;
+        self.entries.insert(key, (value, self.clock));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// The texture for the `crop` of `logo` at `height_px` device pixels,
 /// rasterised the first time a window asks for that size. A logo is always
-/// asked for with one crop, so its name and height key the cache.
+/// asked for with one crop, so its name and height key the cache; dropping a
+/// handle from it frees the texture once no frame still draws it.
 fn texture(ctx: &egui::Context, logo: Logo, crop: Crop, height_px: u32) -> Option<TextureHandle> {
-    type Cache = HashMap<(&'static str, u32), TextureHandle>;
+    type Cache = Bounded<(&'static str, u32), TextureHandle>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = || CACHE.get_or_init(|| Mutex::new(Bounded::new(CACHED_MARKS)));
     let key = (logo.name, height_px.max(1));
-    if let Some(handle) = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .ok()?
-        .get(&key)
-    {
-        return Some(handle.clone());
+    if let Some(handle) = cache().lock().ok()?.get(&key) {
+        return Some(handle);
     }
     let entry = tree(logo)?;
     let (tree, [x0, y0, x1, y1]) = (&entry.0, crop);
@@ -303,11 +355,7 @@ fn texture(ctx: &egui::Context, logo: Logo, crop: Crop, height_px: u32) -> Optio
         image,
         TextureOptions::LINEAR,
     );
-    CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .ok()?
-        .insert(key, handle.clone());
+    cache().lock().ok()?.insert(key, handle.clone());
     Some(handle)
 }
 
@@ -360,7 +408,24 @@ pub fn width_at(logo: Logo, height: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{logo, marks, rating, rating_text, tree, Mark, BBFC, BRAND};
+    use super::{logo, marks, rating, rating_text, tree, Bounded, Mark, BBFC, BRAND};
+
+    #[test]
+    fn the_mark_cache_forgets_the_least_recently_used_height() {
+        let mut cache = Bounded::new(2);
+        cache.insert(("dolby", 26), 1);
+        cache.insert(("dolby", 52), 2);
+        assert_eq!(cache.get(&("dolby", 26)), Some(1));
+        cache.insert(("dolby", 39), 3);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&("dolby", 52)), None, "the oldest went");
+        assert_eq!(cache.get(&("dolby", 26)), Some(1));
+        assert_eq!(cache.get(&("dolby", 39)), Some(3));
+        // Replacing a held key makes no room it does not need.
+        cache.insert(("dolby", 39), 4);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&("dolby", 26)), Some(1));
+    }
 
     #[test]
     fn audio_badges_split_into_logos_and_text() {

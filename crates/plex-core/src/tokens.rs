@@ -1,23 +1,41 @@
 //! Token storage abstraction.
 //!
-//! Two backends, one abstraction ([`TokenStore`]):
+//! Three backends, one abstraction ([`TokenStore`]):
 //!
-//! 1. [`SecretServiceStore`] — the **primary** choice: the XDG Secret Service
-//!    (`org.freedesktop.secrets`) spoken over D-Bus with `zbus` 5.19.0. No
-//!    plaintext token at rest in our own files; storage is the desktop's
+//! 1. [`SecretServiceStore`] — the **primary** choice on Linux: the XDG Secret
+//!    Service (`org.freedesktop.secrets`) spoken over D-Bus with `zbus` 5.19.0.
+//!    No plaintext token at rest in our own files; storage is the desktop's
 //!    secrets daemon (KDE Wallet / gnome-keyring).
-//! 2. [`FileTokenStore`] — a `0600` file in the app config dir. **Never**
-//!    selected automatically: it requires explicit in-app consent
-//!    ([`CONSENT_TEXT`]) whose text is persisted next to the choice
-//!    ([`StoreChoice`]), and the consent text states that the token is
-//!    **plaintext at rest** on disk. Where the OS has no Unix mode bits the
-//!    file is still owner-only, but via the private per-user profile folder
+//! 2. [`CredentialManagerStore`] — the choice on Windows: one generic
+//!    credential per [`TokenKey`] in the user's Windows Credential Manager. The
+//!    Win32 calls live behind [`CredentialVault`], which the app implements with
+//!    `windows-sys` (this crate stays free of FFI and of a Windows-only
+//!    dependency); everything else — naming, limits, migration — is here and is
+//!    unit-tested on every OS. See `wincred.rs`.
+//! 3. [`FileTokenStore`] — a `0600` file in the app config dir, plaintext at
+//!    rest. Used only when neither of the above is available (always on macOS
+//!    for now) and only with a [`Consent`]: either [`CONSENT_TEXT`] shown and
+//!    accepted ([`Consent::granted`]), or the desktop app's sign-in standing for
+//!    agreement ([`Consent::implied_by_sign_in`]) — in which case the recorded
+//!    [`StoreChoice`] says so instead of claiming the text was shown, and the app
+//!    tells the user where the token is kept. Where the OS has no Unix mode bits
+//!    the file is still owner-only, but via the private per-user profile folder
 //!    rather than a literal `0600` mode.
+//!
+//! Every file this module writes is replaced atomically (temp file in the same
+//! directory, flushed, then renamed over the target), so a crash mid-write
+//! leaves the previous file intact. A file that no longer parses anyway (a
+//! crash on a filesystem without atomic rename, a manual edit) is moved aside
+//! to `<name>.corrupt-<unix seconds>` and treated as empty, so one bad file
+//! signs the user out once instead of making every later sign-in fail.
 //!
 //! # Verification status (honest limits)
 //!
 //! * `FileTokenStore` behaviour is covered by unit/integration tests in this
 //!   crate (`tests/token_storage.rs`).
+//! * `CredentialManagerStore` logic is tested against an in-memory
+//!   [`CredentialVault`]; the Win32 vault itself is type-checked for Windows
+//!   but has not been run here.
 //! * `SecretServiceStore` has **no automated test**: the tests run without a
 //!   session D-Bus or secrets daemon, so its D-Bus call shapes follow the XDG
 //!   Secret Service API and only the availability probe is exercised (it
@@ -40,6 +58,11 @@ use crate::secret::SecretString;
 
 // The secret-service backend lives in its own module; these re-exports keep
 // `plex_core::tokens::…` the single import site for storage.
+pub use crate::wincred::{
+    credential_target, CredentialManagerStore, CredentialVault, CREDENTIAL_LEGACY_TARGET,
+    CREDENTIAL_MAX_BLOB_BYTES, CREDENTIAL_PROBE_TARGET, CREDENTIAL_USER_NAME,
+};
+
 pub use crate::secret_service::{
     attribute_safe, SecretServiceStore, SECRET_ACCOUNT_ATTRIBUTE, SECRET_ATTRIBUTES_KEY,
     SECRET_ATTRIBUTES_VALUE, SECRET_COLLECTION_ALIAS, SECRET_IFACE_COLLECTION, SECRET_IFACE_ITEM,
@@ -49,8 +72,10 @@ pub use crate::secret_service::{
 /// Which backend holds the account token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
-    /// XDG Secret Service over D-Bus (primary, no plaintext at rest).
+    /// XDG Secret Service over D-Bus (primary on Linux, no plaintext at rest).
     SecretService,
+    /// Windows Credential Manager, one generic credential per [`TokenKey`].
+    CredentialManager,
     /// `0600` file in the app config dir. Plaintext at rest; consent-gated.
     File,
 }
@@ -61,8 +86,23 @@ impl Backend {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SecretService => "secret-service",
+            Self::CredentialManager => "windows-credential-manager",
             Self::File => "file-0600",
         }
+    }
+
+    /// The backend a recorded [`Backend::as_str`] names, if it is one.
+    #[must_use]
+    pub fn from_recorded(name: &str) -> Option<Self> {
+        [Self::SecretService, Self::CredentialManager, Self::File]
+            .into_iter()
+            .find(|backend| backend.as_str() == name)
+    }
+
+    /// True when the token sits in a plain file rather than an OS keystore.
+    #[must_use]
+    pub fn is_plaintext_at_rest(self) -> bool {
+        matches!(self, Self::File)
     }
 }
 
@@ -82,37 +122,91 @@ pub const CONSENT_HEADLINE: &str = "Store the Plex token in a plaintext file?";
 
 /// The recorded storage decision, persisted as `token-store-choice.json` in the
 /// app config dir. Deliberately contains **no token**, only the backend name,
-/// the consent text that was shown and a timestamp.
+/// how the plaintext fallback was agreed to, the consent text that was shown
+/// (if any) and a timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreChoice {
     /// [`Backend::as_str()`] of the chosen backend.
     pub backend: String,
-    /// The consent text the user was shown ([`CONSENT_TEXT`]) — empty for the
-    /// secret-service choice, which needs no consent.
+    /// The consent text the user was shown ([`CONSENT_TEXT`]) — empty for a
+    /// keystore choice, which needs no consent, and for a file choice whose
+    /// consent was implied rather than shown (see [`StoreChoice::consent`]).
     pub consent_text: String,
+    /// How the choice was agreed to: one of [`CONSENT_NOT_NEEDED`],
+    /// [`CONSENT_SHOWN_AND_ACCEPTED`] or [`CONSENT_IMPLIED_BY_SIGN_IN`]. Empty
+    /// in a choice recorded before this field existed.
+    #[serde(default)]
+    pub consent: String,
     /// Unix seconds of the recorded decision.
     pub decided_at_unix: i64,
 }
 
+/// [`StoreChoice::consent`] for a keystore backend: nothing to agree to.
+pub const CONSENT_NOT_NEEDED: &str = "not-needed";
+/// [`StoreChoice::consent`] when [`CONSENT_TEXT`] was displayed and accepted.
+pub const CONSENT_SHOWN_AND_ACCEPTED: &str = "shown-and-accepted";
+/// [`StoreChoice::consent`] when signing in stood for agreement and the app
+/// discloses the plaintext file instead of asking first.
+pub const CONSENT_IMPLIED_BY_SIGN_IN: &str = "implied-by-sign-in";
+
 /// A user consent to store the token in a plaintext `0600` file.
 ///
-/// Constructed by the UI only after [`CONSENT_TEXT`] has been *displayed*; the
-/// core refuses to build a [`FileTokenStore`] without it.
+/// The core refuses to build a [`FileTokenStore`] without one. There are two
+/// honest ways to hold it, and the recorded [`StoreChoice`] keeps them apart:
+///
+/// * [`Consent::granted`] — a UI displayed [`CONSENT_TEXT`] and the user
+///   accepted it;
+/// * [`Consent::implied_by_sign_in`] — the desktop app's position: a user who
+///   signs in on a machine with no OS keystore wants to stay signed in, and the
+///   only alternative is not being able to sign in at all. The app does not ask
+///   a separate question; it says on the Sources screen that the token is in a
+///   plaintext file only this user can read, and removing the source deletes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Consent {
-    /// True only when the UI actually showed [`CONSENT_TEXT`] and the user
-    /// accepted it.
+    /// True only when the file fallback may be used.
     pub granted: bool,
+    /// True when [`CONSENT_TEXT`] was actually displayed and accepted; false
+    /// when the consent is implied (or declined).
+    pub shown: bool,
 }
 
 impl Consent {
     /// Consent was not given: the file fallback must not be used.
-    pub const DECLINED: Consent = Consent { granted: false };
+    pub const DECLINED: Consent = Consent {
+        granted: false,
+        shown: false,
+    };
 
     /// Consent given after showing [`CONSENT_TEXT`].
     #[must_use]
     pub fn granted() -> Consent {
-        Consent { granted: true }
+        Consent {
+            granted: true,
+            shown: true,
+        }
+    }
+
+    /// Consent implied by signing in, with the plaintext location disclosed by
+    /// the app afterwards rather than asked about first. Recorded as
+    /// [`CONSENT_IMPLIED_BY_SIGN_IN`], never as the consent text having been
+    /// shown.
+    #[must_use]
+    pub fn implied_by_sign_in() -> Consent {
+        Consent {
+            granted: true,
+            shown: false,
+        }
+    }
+
+    /// The [`StoreChoice::consent`] value this consent records for the file
+    /// backend.
+    #[must_use]
+    pub fn recorded_as(self) -> &'static str {
+        match (self.granted, self.shown) {
+            (true, true) => CONSENT_SHOWN_AND_ACCEPTED,
+            (true, false) => CONSENT_IMPLIED_BY_SIGN_IN,
+            (false, _) => "",
+        }
     }
 }
 
@@ -169,10 +263,21 @@ impl TokenKey {
         })
     }
 
-    /// The exact string both backends key on.
+    /// The exact string every backend keys on.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.value
+    }
+
+    /// Rebuild a key from its [`TokenKey::as_str`] form (a key read back from
+    /// the token file), validated exactly as the constructors validate it.
+    pub(crate) fn from_stored(value: &str) -> Option<Self> {
+        let rest = value.strip_prefix("chewvy:")?;
+        let (source, id) = rest.split_once(':')?;
+        match source {
+            Self::PLEX | Self::JELLYFIN => Self::new(source, id).ok(),
+            _ => None,
+        }
     }
 }
 
@@ -317,31 +422,148 @@ fn platform_config_root() -> Option<PathBuf> {
     dirs_sys::home_dir().map(|home| home.join("Library").join("Application Support"))
 }
 
-/// Write `bytes` to `path`, owner-only: created with mode `0600` and re-chmod-ed
-/// so a pre-existing file (which `create` + `.mode()` leaves alone) ends up `0600`.
-#[cfg(unix)]
+/// Replace `path` with `bytes`, atomically and owner-only.
+///
+/// The bytes go to a fresh temp file in the same directory (mode `0600` on
+/// Unix; elsewhere the per-user profile folder is private by ACL), are flushed
+/// to disk, and only then is the temp file renamed over `path`. A crash at any
+/// point leaves either the old file or the new one, never a truncated mix — an
+/// earlier non-Unix version truncated in place, so a crash mid-write left a
+/// half-written `tokens.json`. `std::fs::rename` replaces an existing target on
+/// every platform (`MoveFileExW(MOVEFILE_REPLACE_EXISTING)`-style on Windows).
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    remove_stale_temps(path);
+    let temp = temp_sibling(path)?;
+    let written = write_new_private(&temp, bytes).and_then(|()| replace_with(&temp, path));
+    if written.is_err() {
+        // The temp file may hold a token: never leave it behind.
+        let _ = std::fs::remove_file(&temp);
+    }
+    written?;
+    sync_parent_dir(path);
+    Ok(())
 }
 
-/// Non-Unix hosts have no `0600`: the per-user profile folder this file lives in
-/// is already private to the user by ACL, so a plain create protects it.
-#[cfg(not(unix))]
-pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
+/// Marker in a temp file's name: `.<name>.<random>.tmp` beside `<name>`.
+const TEMP_SUFFIX: &str = ".tmp";
+
+/// Temp files older than this are leftovers of a crashed write, not a write in
+/// flight in another instance, and are removed before the next write.
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A temp path beside `path` that no other writer can be using: a random part
+/// from the OS generator (a counter alone could collide across processes).
+fn temp_sibling(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|_| std::io::Error::other("no randomness"))?;
+    let tag: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(path.with_file_name(format!(".{name}.{tag}{TEMP_SUFFIX}")))
+}
+
+/// True when `candidate` is a temp file [`temp_sibling`] made for `name`.
+fn is_temp_of(name: &str, candidate: &str) -> bool {
+    candidate
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(TEMP_SUFFIX))
+        .is_some_and(|tag| !tag.is_empty() && tag.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Best-effort removal of temp files a crashed write left beside `path`, which
+/// may hold a token. Recent ones are left alone in case another instance is
+/// mid-write.
+fn remove_stale_temps(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(candidate) = file_name.to_str() else {
+            continue;
+        };
+        if !is_temp_of(name, candidate) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_TEMP_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Create `path` (which must not exist), write `bytes` and flush them to disk.
+fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // A umask can only clear bits from 0600; this restores owner read/write if
+    // an unusual umask cleared those too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()
+}
+
+/// Rename `temp` over `path`. On Windows a virus scanner or indexer that has
+/// the old file open briefly makes the rename fail with a sharing violation
+/// or access denied, so it is retried a few times before giving up.
+fn replace_with(temp: &Path, path: &Path) -> std::io::Result<()> {
+    const ATTEMPTS: u32 = if cfg!(windows) { 5 } else { 1 };
+    let mut attempt = 1;
+    loop {
+        match std::fs::rename(temp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < ATTEMPTS && is_transient_rename_error(&err) => {
+                std::thread::sleep(std::time::Duration::from_millis(20 * u64::from(attempt)));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// `ERROR_ACCESS_DENIED` (5) and `ERROR_SHARING_VIOLATION` (32): the target is
+/// held open by someone else for a moment.
+fn is_transient_rename_error(err: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+/// Make the rename itself durable: on Unix the directory entry lives in the
+/// directory, which has to be synced separately. Best effort; Windows has no
+/// equivalent for a directory handle opened this way.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Create `path` and its missing parents, private to the owner: mode `0700` on
@@ -412,15 +634,22 @@ impl StorePaths {
     }
 }
 
-/// Load the recorded storage choice, if any.
+/// Load the recorded storage choice, if any. A choice file that no longer
+/// parses is moved aside (see [`read_json_or_quarantine`]) and reads as no
+/// choice, so the next [`open_store`] simply records a fresh one.
 pub fn load_choice(paths: &StorePaths) -> Result<Option<StoreChoice>, CoreError> {
-    match std::fs::read_to_string(paths.choice_file()) {
-        Ok(text) => serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|_| CoreError::Storage(StorageError::Payload)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(CoreError::Storage(StorageError::Io)),
-    }
+    read_json_or_quarantine(&paths.choice_file())
+}
+
+/// The backend the last [`open_store`] recorded, for a UI that says where
+/// tokens are kept. `None` before any store was opened, or when the record is
+/// unreadable. Cheap: one small file read.
+#[must_use]
+pub fn recorded_backend(paths: &StorePaths) -> Option<Backend> {
+    load_choice(paths)
+        .ok()
+        .flatten()
+        .and_then(|choice| Backend::from_recorded(&choice.backend))
 }
 
 /// Persist the storage choice (backend + consent text + timestamp). Writes the
@@ -430,55 +659,138 @@ pub fn record_choice(paths: &StorePaths, choice: &StoreChoice) -> Result<(), Cor
     write_private_json(&paths.choice_file(), choice)
 }
 
-/// Token-store bookkeeping helpers: create the config dir `0700`, write the
-/// choice, then pick a backend.
+/// Which backend [`open_store_with`] picks, given what is available. Pure, so
+/// the rule is tested on every OS:
 ///
-/// Selection rule: secret service first; the file backend is used **only** when
-/// `consent` is [`Consent::granted`] (the UI having displayed [`CONSENT_TEXT`]),
-/// otherwise [`CoreError::ConsentRequired`] and nothing is written.
+/// 1. an available Windows Credential Manager;
+/// 2. an available Secret Service;
+/// 3. the plaintext file, only with a granted [`Consent`];
+/// 4. otherwise [`CoreError::ConsentRequired`] (nothing is written).
+pub fn select_backend(
+    credential_manager: bool,
+    secret_service: bool,
+    consent: Consent,
+) -> Result<Backend, CoreError> {
+    if credential_manager {
+        Ok(Backend::CredentialManager)
+    } else if secret_service {
+        Ok(Backend::SecretService)
+    } else if consent.granted {
+        Ok(Backend::File)
+    } else {
+        Err(CoreError::ConsentRequired)
+    }
+}
+
+/// [`open_store_with`] without an OS credential vault: Secret Service first,
+/// then the consent-gated file.
 pub fn open_store(
     paths: &StorePaths,
     consent: Consent,
     now_unix: i64,
 ) -> Result<Box<dyn TokenStore>, CoreError> {
-    match SecretServiceStore::probe() {
-        Ok(store) => {
-            record_choice(
-                paths,
-                &StoreChoice {
-                    backend: Backend::SecretService.as_str().to_owned(),
-                    consent_text: String::new(),
-                    decided_at_unix: now_unix,
-                },
-            )?;
-            Ok(Box::new(store))
-        }
-        Err(secret_service_error) => {
-            if !consent.granted {
-                // Refuse silently: no token is stored anywhere, and the UI must
-                // show CONSENT_TEXT before anything else can happen.
-                return Err(CoreError::ConsentRequired);
+    open_store_with(paths, consent, now_unix, None)
+}
+
+/// Open the token store for this machine and record the choice.
+///
+/// Selection follows [`select_backend`]. `vault` is the OS credential vault the
+/// caller can offer (the app passes its Windows Credential Manager vault on
+/// Windows and `None` elsewhere); it counts as available when a probe read
+/// answers. When it is chosen, tokens an earlier build left in the plaintext
+/// file are moved into it ([`CredentialManagerStore::adopt_file_tokens`]); if
+/// that move fails, the file store is used for this call (with `consent`) so
+/// the user stays signed in, and the move is retried on the next open.
+///
+/// The file backend is used **only** when `consent` is granted, otherwise
+/// [`CoreError::ConsentRequired`] and nothing is written.
+pub fn open_store_with(
+    paths: &StorePaths,
+    consent: Consent,
+    now_unix: i64,
+    vault: Option<Box<dyn CredentialVault>>,
+) -> Result<Box<dyn TokenStore>, CoreError> {
+    let manager = vault.and_then(|vault| CredentialManagerStore::probe(vault).ok());
+    if let Some(store) = manager {
+        match store.adopt_file_tokens(paths) {
+            Ok(()) => {
+                record_if_changed(
+                    paths,
+                    &keystore_choice(Backend::CredentialManager, now_unix),
+                )?;
+                return Ok(Box::new(store));
             }
-            record_choice(
-                paths,
-                &StoreChoice {
-                    backend: Backend::File.as_str().to_owned(),
-                    consent_text: CONSENT_TEXT.to_owned(),
-                    decided_at_unix: now_unix,
-                },
-            )?;
-            let store = FileTokenStore::with_consent(
-                &paths.token_file(),
-                &paths.legacy_token_file(),
-                consent,
-            )?;
-            // The failure of the secret service is reported to the UI (it
-            // explains why the plaintext fallback is on the table at all), but
-            // it must not be a hard error: the user already consented.
-            let _ = secret_service_error;
-            Ok(Box::new(store))
+            Err(_) => {
+                log::warn!(
+                    "could not move saved sign-ins into Windows Credential Manager; \
+                     keeping them in the file for now"
+                );
+                return open_file_store(paths, consent, now_unix);
+            }
         }
     }
+    match SecretServiceStore::probe() {
+        Ok(store) => {
+            record_if_changed(paths, &keystore_choice(Backend::SecretService, now_unix))?;
+            Ok(Box::new(store))
+        }
+        // Why the secret service is unavailable is not a hard error once the
+        // user has consented; without consent nothing is stored anywhere.
+        Err(_) => open_file_store(paths, consent, now_unix),
+    }
+}
+
+/// [`record_choice`], unless the same decision is already on file: the store
+/// is opened for every background command, and rewriting (and flushing) the
+/// same record each time would only churn the disk. The kept record's
+/// `decided_at_unix` is then when the decision was first made.
+fn record_if_changed(paths: &StorePaths, choice: &StoreChoice) -> Result<(), CoreError> {
+    let same = load_choice(paths).ok().flatten().is_some_and(|recorded| {
+        recorded.backend == choice.backend
+            && recorded.consent == choice.consent
+            && recorded.consent_text == choice.consent_text
+    });
+    if same {
+        return Ok(());
+    }
+    record_choice(paths, choice)
+}
+
+/// The recorded choice of a keystore backend, which needs no consent.
+fn keystore_choice(backend: Backend, now_unix: i64) -> StoreChoice {
+    StoreChoice {
+        backend: backend.as_str().to_owned(),
+        consent_text: String::new(),
+        consent: CONSENT_NOT_NEEDED.to_owned(),
+        decided_at_unix: now_unix,
+    }
+}
+
+/// The consent-gated plaintext file, with the choice recorded honestly: the
+/// consent text only when it was shown.
+fn open_file_store(
+    paths: &StorePaths,
+    consent: Consent,
+    now_unix: i64,
+) -> Result<Box<dyn TokenStore>, CoreError> {
+    // Without consent this is `ConsentRequired` and nothing is written.
+    select_backend(false, false, consent)?;
+    record_if_changed(
+        paths,
+        &StoreChoice {
+            backend: Backend::File.as_str().to_owned(),
+            consent_text: if consent.shown {
+                CONSENT_TEXT.to_owned()
+            } else {
+                String::new()
+            },
+            consent: consent.recorded_as().to_owned(),
+            decided_at_unix: now_unix,
+        },
+    )?;
+    let store =
+        FileTokenStore::with_consent(&paths.token_file(), &paths.legacy_token_file(), consent)?;
+    Ok(Box::new(store))
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +954,49 @@ impl TokenStore for FileTokenStore {
     }
 }
 
+/// Every token the plaintext files under `paths` hold: the keyed entries whose
+/// keys still validate, and the pre-keying token. For moving them into an OS
+/// keystore ([`CredentialManagerStore::adopt_file_tokens`]); consent is not
+/// needed to *read* what an earlier run already wrote.
+pub(crate) fn file_tokens(paths: &StorePaths) -> Result<FileTokens, CoreError> {
+    let keyed = read_keyed(&paths.token_file())?
+        .map(|record| {
+            record
+                .tokens
+                .into_iter()
+                .filter(|(_, entry)| !entry.token.is_empty())
+                .filter_map(|(key, entry)| {
+                    TokenKey::from_stored(&key).map(|key| (key, SecretString::new(entry.token)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let legacy = read_record(&paths.legacy_token_file())?
+        .filter(|record| !record.token.is_empty())
+        .map(|record| SecretString::new(record.token));
+    Ok(FileTokens { keyed, legacy })
+}
+
+/// What [`file_tokens`] found in the plaintext files.
+pub(crate) struct FileTokens {
+    /// The keyed entries of `tokens.json`.
+    pub(crate) keyed: Vec<(TokenKey, SecretString)>,
+    /// The pre-keying token of `token.json`.
+    pub(crate) legacy: Option<SecretString>,
+}
+
+/// Delete both plaintext token files under `paths`; absent files are fine.
+pub(crate) fn remove_file_tokens(paths: &StorePaths) -> Result<(), CoreError> {
+    for path in [paths.token_file(), paths.legacy_token_file()] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(CoreError::Storage(StorageError::Io)),
+        }
+    }
+    Ok(())
+}
+
 impl std::fmt::Debug for FileTokenStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileTokenStore")
@@ -652,28 +1007,67 @@ impl std::fmt::Debug for FileTokenStore {
 }
 
 fn read_keyed(path: &Path) -> Result<Option<FileKeyedRecord>, CoreError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
+    read_json_or_quarantine(path)
+}
+
+fn read_record(path: &Path) -> Result<Option<FileRecord>, CoreError> {
+    read_json_or_quarantine(path)
+}
+
+/// Read one of this module's JSON files. Missing reads as `None`. A file that
+/// is there but does not parse (bad JSON, bad UTF-8, wrong shape) is moved
+/// aside by [`quarantine_corrupt`] and also reads as `None`: an earlier version
+/// returned a payload error here, which made every later `store` fail on the
+/// same file forever. Only a real I/O failure is an error.
+fn read_json_or_quarantine<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, CoreError> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
             tighten_file_mode(path);
-            serde_json::from_str(&text)
-                .map(Some)
-                .map_err(|_| CoreError::Storage(StorageError::Payload))
+            match serde_json::from_slice(&bytes) {
+                Ok(value) => Ok(Some(value)),
+                Err(_) => {
+                    quarantine_corrupt(path, unix_now());
+                    Ok(None)
+                }
+            }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(CoreError::Storage(StorageError::Io)),
     }
 }
 
-fn read_record(path: &Path) -> Result<Option<FileRecord>, CoreError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            tighten_file_mode(path);
-            serde_json::from_str(&text)
-                .map(Some)
-                .map_err(|_| CoreError::Storage(StorageError::Payload))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(CoreError::Storage(StorageError::Io)),
+/// Where [`quarantine_corrupt`] moves an unparsable `path`.
+#[must_use]
+pub fn corrupt_path(path: &Path, now_unix: i64) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".corrupt-{now_unix}"));
+    path.with_file_name(name)
+}
+
+/// Move an unparsable file aside so the next write starts clean. It is kept
+/// (owner-only, like the original) rather than deleted, for anyone who wants
+/// to look at what went wrong; only its path is logged, never its contents.
+/// If it cannot even be moved, it is removed: the next write replaces it
+/// anyway, and an unreadable token is no use to anyone.
+fn quarantine_corrupt(path: &Path, now_unix: i64) {
+    let aside = corrupt_path(path, now_unix);
+    if std::fs::rename(path, &aside).is_ok() {
+        log::warn!(
+            "{} did not parse; moved it to {} and continued without it",
+            path.display(),
+            aside.display()
+        );
+    } else {
+        let _ = std::fs::remove_file(path);
+        log::warn!(
+            "{} did not parse and could not be moved aside; removed it",
+            path.display()
+        );
     }
 }
 
@@ -869,5 +1263,206 @@ mod tests {
             "a group/other-writable parent is refused, not chmod-ed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_atomic_write_replaces_the_file_and_leaves_no_temp_behind() {
+        let dir = temp_dir("atomic");
+        assert!(create_private_dir(&dir).is_ok());
+        let path = dir.join("tokens.json");
+        assert!(write_private_file(&path, b"one").is_ok());
+        assert!(write_private_file(&path, b"two").is_ok());
+        assert_eq!(std::fs::read(&path).ok().as_deref(), Some(&b"two"[..]));
+        assert_eq!(names_in(&dir), vec!["tokens.json".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_file_whole() {
+        let dir = temp_dir("atomic-fail");
+        assert!(create_private_dir(&dir).is_ok());
+        let path = dir.join("tokens.json");
+        assert!(write_private_file(&path, b"intact").is_ok());
+        // Make the final rename impossible: the target name becomes a
+        // non-empty directory, so the write fails after the temp file is full.
+        let blocked = dir.join("blocked");
+        assert!(std::fs::create_dir_all(blocked.join("inner")).is_ok());
+        assert!(write_private_file(&blocked, b"new").is_err());
+        assert_eq!(std::fs::read(&path).ok().as_deref(), Some(&b"intact"[..]));
+        assert_eq!(
+            names_in(&dir),
+            vec!["blocked".to_owned(), "tokens.json".to_owned()],
+            "the temp file of a failed write is removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_names_are_recognised_only_for_their_own_file() {
+        assert!(is_temp_of(
+            "tokens.json",
+            ".tokens.json.0a1b2c3d4e5f6789.tmp"
+        ));
+        assert!(!is_temp_of(
+            "tokens.json",
+            ".token.json.0a1b2c3d4e5f6789.tmp"
+        ));
+        assert!(!is_temp_of("tokens.json", "tokens.json"));
+        assert!(!is_temp_of("tokens.json", ".tokens.json..tmp"));
+        assert!(!is_temp_of("tokens.json", ".tokens.json.notahexpart.tmp"));
+        assert!(!is_temp_of("tokens.json", "tokens.json.corrupt-12"));
+        let made = temp_sibling(Path::new("/x/tokens.json")).ok();
+        let name = made
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        assert!(name.is_some_and(|name| is_temp_of("tokens.json", &name)));
+    }
+
+    #[test]
+    fn a_stale_temp_file_is_cleaned_up_by_the_next_write() {
+        let dir = temp_dir("stale");
+        assert!(create_private_dir(&dir).is_ok());
+        let path = dir.join("tokens.json");
+        let leftover = dir.join(".tokens.json.00ff00ff00ff00ff.tmp");
+        assert!(std::fs::write(&leftover, b"half a token").is_ok());
+        let old = std::time::SystemTime::now() - STALE_TEMP_AGE * 2;
+        let aged = std::fs::File::options()
+            .write(true)
+            .open(&leftover)
+            .and_then(|file| file.set_modified(old));
+        assert!(aged.is_ok());
+        let fresh = dir.join(".tokens.json.11ee11ee11ee11ee.tmp");
+        assert!(std::fs::write(&fresh, b"in flight").is_ok());
+        assert!(write_private_file(&path, b"ok").is_ok());
+        assert!(!leftover.exists(), "a crashed write's temp file is removed");
+        assert!(fresh.exists(), "a recent temp file may be another writer's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_token_file_is_moved_aside_and_storing_works_again() {
+        let dir = temp_dir("corrupt");
+        let paths = StorePaths::in_dir(&dir);
+        assert!(create_private_dir(&dir).is_ok());
+        assert!(std::fs::write(paths.token_file(), b"{\"schema_version\": 1, \"tok").is_ok());
+        let Ok(store) = FileTokenStore::with_consent(
+            &paths.token_file(),
+            &paths.legacy_token_file(),
+            Consent::granted(),
+        ) else {
+            panic!("file store");
+        };
+        let Ok(key) = TokenKey::plex("abc") else {
+            panic!("key");
+        };
+        assert!(store.store(&key, &SecretString::new("fresh")).is_ok());
+        assert_eq!(store.load(&key), Ok(Some(SecretString::new("fresh"))));
+        let names = names_in(&dir);
+        assert!(
+            names
+                .iter()
+                .any(|name| name.starts_with("tokens.json.corrupt-")),
+            "the unparsable file is kept aside: {names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_choice_file_reads_as_no_choice() {
+        let dir = temp_dir("corrupt-choice");
+        let paths = StorePaths::in_dir(&dir);
+        assert!(create_private_dir(&dir).is_ok());
+        assert!(std::fs::write(paths.choice_file(), [0xff, 0xfe, 0x00]).is_ok());
+        assert_eq!(load_choice(&paths), Ok(None));
+        assert_eq!(recorded_backend(&paths), None);
+        assert!(!paths.choice_file().exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_corrupt_path_sits_beside_the_original() {
+        assert_eq!(
+            corrupt_path(Path::new("/cfg/tokens.json"), 42),
+            PathBuf::from("/cfg/tokens.json.corrupt-42")
+        );
+    }
+
+    #[test]
+    fn backend_selection_prefers_os_keystores_and_gates_the_file() {
+        let implied = Consent::implied_by_sign_in();
+        assert_eq!(
+            select_backend(true, true, Consent::DECLINED),
+            Ok(Backend::CredentialManager)
+        );
+        assert_eq!(
+            select_backend(false, true, Consent::DECLINED),
+            Ok(Backend::SecretService)
+        );
+        assert_eq!(select_backend(false, false, implied), Ok(Backend::File));
+        assert_eq!(
+            select_backend(false, false, Consent::granted()),
+            Ok(Backend::File)
+        );
+        assert_eq!(
+            select_backend(false, false, Consent::DECLINED),
+            Err(CoreError::ConsentRequired)
+        );
+    }
+
+    #[test]
+    fn consent_records_say_how_it_was_given() {
+        assert_eq!(Consent::granted().recorded_as(), CONSENT_SHOWN_AND_ACCEPTED);
+        assert_eq!(
+            Consent::implied_by_sign_in().recorded_as(),
+            CONSENT_IMPLIED_BY_SIGN_IN
+        );
+        assert_eq!(Consent::DECLINED.recorded_as(), "");
+        for backend in [
+            Backend::SecretService,
+            Backend::CredentialManager,
+            Backend::File,
+        ] {
+            assert_eq!(Backend::from_recorded(backend.as_str()), Some(backend));
+        }
+        assert_eq!(Backend::from_recorded("keychain"), None);
+        assert!(Backend::File.is_plaintext_at_rest());
+        assert!(!Backend::CredentialManager.is_plaintext_at_rest());
+    }
+
+    #[test]
+    fn a_choice_recorded_before_the_consent_field_still_loads() {
+        let dir = temp_dir("old-choice");
+        let paths = StorePaths::in_dir(&dir);
+        assert!(create_private_dir(&dir).is_ok());
+        let old = br#"{"backend":"file-0600","consent_text":"x","decided_at_unix":1}"#;
+        assert!(std::fs::write(paths.choice_file(), old).is_ok());
+        assert_eq!(recorded_backend(&paths), Some(Backend::File));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_keys_round_trip_and_foreign_keys_do_not() {
+        let Ok(key) = TokenKey::jellyfin("0123abcd") else {
+            panic!("key");
+        };
+        assert_eq!(TokenKey::from_stored(key.as_str()), Some(key));
+        assert_eq!(TokenKey::from_stored("chewvy:other:abc"), None);
+        assert_eq!(TokenKey::from_stored("chewvy:plex:"), None);
+        assert_eq!(TokenKey::from_stored("plex:abc"), None);
     }
 }

@@ -681,3 +681,39 @@ fn an_episode_leads_to_its_show_and_season_and_a_season_to_its_show() {
     })
     .is_empty());
 }
+
+#[test]
+fn an_empty_season_stops_waiting_instead_of_loading_forever() {
+    let children = wire_children("show_children_seasons.json");
+    let mut page = Page::open(show(), &children);
+    let season = page.season_key.clone().unwrap_or_default();
+    assert_eq!(page.pending(), Some(season.as_str()));
+    // The season answers, and lists nothing.
+    page.fill(&season, &[]);
+    assert!(page.season_empty);
+    assert_eq!(
+        page.pending(),
+        None,
+        "an answered season is not asked again"
+    );
+    // An empty answer for some other season says nothing about this one.
+    let mut other = Page::open(show(), &children);
+    other.fill("not-the-season-in-view", &[]);
+    assert!(!other.season_empty);
+    // Choosing another season starts a new wait.
+    page.select_season("36200");
+    assert!(!page.season_empty);
+    assert_eq!(page.pending(), Some("36200"));
+}
+
+#[test]
+fn the_head_is_reserved_once() {
+    // Nothing laid out yet: the whole head and the gap after it.
+    assert_eq!(super::head::remaining(300.0, 0.0), 340.0);
+    // A child layout already moved the cursor most of the way down.
+    assert_eq!(super::head::remaining(300.0, 260.0), 80.0);
+    // Past the end, or a broken measure: never negative, never NaN.
+    assert_eq!(super::head::remaining(300.0, 900.0), 0.0);
+    assert_eq!(super::head::remaining(300.0, f32::NAN), 340.0);
+    assert_eq!(super::head::remaining(300.0, -50.0), 340.0);
+}

@@ -81,11 +81,13 @@ Which values Plex accepts from an unregistered desktop client is [U].
   crash dumps or the interface, and travels in a header, not a query string.
   Access to one server additionally uses that resource's `accessToken`
   (§1 item 6).
-- Storage: the XDG Secret Service over D-Bus first (no plaintext at rest;
-  needs a running session daemon). The alternative is a `0600` file in the
-  config directory, which is plaintext at rest: any process of the same user,
-  a backup or a stolen disk can read it. The file is used only after the user
-  has been shown that and agreed.
+- Storage: Windows Credential Manager on Windows, the XDG Secret Service over
+  D-Bus on Linux (no plaintext at rest; needs a running session daemon). The
+  alternative is a `0600` file in the config directory, which is plaintext at
+  rest: any process of the same user, a backup or a stolen disk can read it.
+  The file needs a recorded consent; the desktop app implies it by signing in
+  and discloses the file on the Sources screen (docs/ARCHITECTURE.md, "Tokens
+  and secrets").
 - Expiry: `rememberExpiresAt` (L91). "Remember the account token for 14 days"
   is a reference docstring only. Pin lifetime and token lifetime are [U].
 - Cancel and sign-out: `DELETE https://plex.tv/api/v2/users/signout` (L118)

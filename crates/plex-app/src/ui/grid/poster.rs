@@ -69,6 +69,9 @@ pub(crate) fn poster(
     if focused {
         response.request_focus();
     }
+    // A poster's screen moves its own selection (it knows rows that are not
+    // laid out), so the focus engine only takes the focus in and out.
+    crate::ui::tenfoot::enter(ui.ctx(), "posters", crate::ui::tenfoot::Group::delegated());
     cards::focus_ring(
         ui,
         inner.response.rect,
@@ -76,6 +79,7 @@ pub(crate) fn poster(
         cards::CARD_RADIUS,
         focused,
     );
+    crate::ui::tenfoot::leave(ui.ctx());
     if elided && (response.hovered() || response.has_focus()) {
         full_title(
             ui,

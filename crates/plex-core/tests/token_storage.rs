@@ -346,6 +346,7 @@ fn the_granted_choice_is_recorded_with_the_consent_text_that_was_shown() {
     let manual = StoreChoice {
         backend: Backend::File.as_str().to_owned(),
         consent_text: CONSENT_TEXT.to_owned(),
+        consent: plex_core::tokens::CONSENT_SHOWN_AND_ACCEPTED.to_owned(),
         decided_at_unix: 1_700_000_002,
     };
     record_choice(&paths, &manual).expect("record_choice must write");
@@ -407,12 +408,17 @@ fn the_store_debug_and_error_text_never_show_the_token() {
     );
     assert!(debug.contains("FileTokenStore") && debug.contains("token.json"));
 
-    // A corrupt token file yields a fixed storage code, not the payload.
+    // A corrupt token file is moved aside and reads as empty (it used to be a
+    // permanent `bad-payload` error that also broke every later store); the
+    // storage error codes stay fixed strings that never carry the payload.
     std::fs::write(&path, b"not json at all").expect("test must be able to corrupt the file");
-    let error = store
-        .load(&key())
-        .expect_err("a corrupt token file must be a storage error");
-    assert_eq!(error, CoreError::Storage(StorageError::Payload));
+    assert_eq!(store.load(&key()), Ok(None));
+    assert!(!path.exists(), "the corrupt file was moved aside");
+    store
+        .store(&key(), &token())
+        .expect("a store after corruption works");
+    assert_eq!(store.load(&key()), Ok(Some(token())));
+    let error = CoreError::Storage(StorageError::Payload);
     assert_eq!(error.to_string(), "token storage failure: bad-payload");
     assert!(!format!("{error:?}").contains(MOCK_TOKEN));
 

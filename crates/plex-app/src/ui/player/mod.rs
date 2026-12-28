@@ -17,6 +17,8 @@ use egui::{pos2, vec2, Align2, Color32, CursorIcon, Key, Rect, Sense, Shape};
 use crate::player::{self, marker_at, Ended, MarkerKind, NextUp, Player};
 use crate::ui::images::Artwork;
 use crate::ui::marks::icon::{self, Icon, Size};
+use crate::ui::tenfoot::nav::{self, PlayerArrow, PlayerBack};
+use crate::ui::tenfoot::Dir;
 use crate::ui::{controls, theme};
 
 /// What the app does after this frame.
@@ -40,7 +42,7 @@ pub enum Action {
 }
 
 /// Which popover is open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Menu {
     Audio,
     Subtitles,
@@ -81,6 +83,15 @@ pub struct Overlay {
     pub(crate) group: Option<together::Badge>,
     /// What was chosen in the group panel this frame.
     pub(crate) pick: Option<together::Pick>,
+    /// The keyboard focus was on one of the controls when the last frame
+    /// ended. Kept because Escape has already cleared egui's focus by the
+    /// time its press is read.
+    on_controls: bool,
+    /// How many presses in a row have seeked from the focused seek bar, so a
+    /// held key covers a film in seconds rather than minutes.
+    pub(crate) seek_run: u32,
+    /// Give the focus to Play/Pause when the controls are next drawn.
+    pub(crate) focus_play: bool,
 }
 
 impl Default for Overlay {
@@ -98,6 +109,9 @@ impl Default for Overlay {
             requality: None,
             group: None,
             pick: None,
+            on_controls: false,
+            seek_run: 0,
+            focus_play: false,
         }
     }
 }
@@ -139,6 +153,9 @@ impl Overlay {
             Some(Ended::Stopped) => return Action::Back(None),
             _ => {}
         }
+        // The player places the focus itself: its controls are hidden most
+        // of the time, and then the arrows seek.
+        crate::ui::tenfoot::manual_screen(root.ctx(), "player");
         if let Some(action) = self.keys(root.ctx(), p) {
             return action;
         }
@@ -186,6 +203,11 @@ impl Overlay {
         }
         if !visible {
             root.ctx().set_cursor_icon(CursorIcon::None);
+            // Hidden controls hold no focus: the arrows are seeking again.
+            if let Some(id) = root.ctx().memory(|m| m.focused()) {
+                root.ctx().memory_mut(|m| m.surrender_focus(id));
+            }
+            self.on_controls = false;
             return Action::Stay;
         }
         if self.top_bar(root, screen, p) {
@@ -207,6 +229,7 @@ impl Overlay {
         if self.info {
             menus::info_sheet(root, p);
         }
+        self.on_controls = root.ctx().memory(|m| m.focused()).is_some();
         if let Some(at) = p.take_restart() {
             let index = p.request().quality;
             return Action::Requality { index, at };
@@ -256,19 +279,55 @@ impl Overlay {
 
     /// Keyboard shortcuts; `Some` when a key leaves the player.
     fn keys(&mut self, ctx: &egui::Context, p: &mut Player) -> Option<Action> {
-        let pressed: Vec<Key> = ctx.input(|i| {
+        let mut pressed: Vec<Key> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
                     egui::Event::Key {
-                        key, pressed: true, ..
-                    } => Some(*key),
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => {
+                        // Ctrl with + or - sizes the interface; alone they
+                        // are the volume.
+                        let sizing = modifiers.command
+                            && matches!(key, Key::Plus | Key::Equals | Key::Minus);
+                        (!sizing).then_some(*key)
+                    }
                     _ => None,
                 })
                 .collect()
         });
-        if ctx.egui_wants_keyboard_input() {
+        // A remote's Back key and the mouse's back button are Escape.
+        if crate::ui::tenfoot::back_requested(ctx) {
+            pressed.push(Key::Escape);
+        }
+        // Typing belongs to the field. A focused control takes the keys that
+        // work it (Space, Enter, the arrows, Tab) and nothing else: Back
+        // must still close a menu whose row holds the focus, and in a
+        // ten-foot layout some control nearly always does.
+        if ctx.text_edit_focused() {
             return None;
+        }
+        // Any key keeps the controls up, including the arrows that only move
+        // the focus along them.
+        if !pressed.is_empty() {
+            self.last_activity = Instant::now();
+        }
+        if ctx.memory(|m| m.focused()).is_some() {
+            pressed.retain(|key| {
+                !matches!(
+                    key,
+                    Key::Space
+                        | Key::Enter
+                        | Key::Tab
+                        | Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::ArrowUp
+                        | Key::ArrowDown
+                )
+            });
         }
         for key in pressed {
             self.last_activity = Instant::now();
@@ -279,15 +338,46 @@ impl Overlay {
         None
     }
 
+    /// An arrow key. At a desk Left and Right seek and Up and Down are the
+    /// volume, whatever holds the focus. In a ten-foot layout the arrows are
+    /// all a remote has: they seek and bring up the controls while the focus
+    /// is on none of them, and move the focus once it is.
+    fn arrow(&mut self, ctx: &egui::Context, p: &mut Player, dir: Dir) {
+        let volume = p.snapshot().volume;
+        if !crate::ui::tenfoot::active(ctx) {
+            match dir {
+                Dir::Left => p.seek_by(-10.0),
+                Dir::Right => p.seek_by(10.0),
+                Dir::Up => p.set_volume(volume + 5.0),
+                Dir::Down => p.set_volume(volume - 5.0),
+            }
+            return;
+        }
+        let on_controls = ctx.memory(|m| m.focused()).is_some();
+        match nav::player_arrow(dir, on_controls) {
+            PlayerArrow::Seek(by) => p.seek_by(by),
+            PlayerArrow::ShowControls => self.focus_play = true,
+            PlayerArrow::Navigate => {}
+        }
+    }
+
     fn key(&mut self, ctx: &egui::Context, p: &mut Player, key: Key) -> Option<Action> {
         let snap = p.snapshot();
         let (volume, muted, speed) = (snap.volume, snap.muted, snap.speed);
+        let ten_foot = crate::ui::tenfoot::active(ctx);
         match key {
             Key::Space | Key::K => p.toggle_pause(),
-            Key::ArrowLeft | Key::J => p.seek_by(-10.0),
-            Key::ArrowRight | Key::L => p.seek_by(10.0),
-            Key::ArrowUp => p.set_volume(volume + 5.0),
-            Key::ArrowDown => p.set_volume(volume - 5.0),
+            // OK on a remote: with the focus on a control egui presses it;
+            // with it on none, it is play and pause.
+            Key::Enter if ten_foot && ctx.memory(|m| m.focused()).is_none() => p.toggle_pause(),
+            Key::J => p.seek_by(-10.0),
+            Key::L => p.seek_by(10.0),
+            Key::ArrowLeft => self.arrow(ctx, p, Dir::Left),
+            Key::ArrowRight => self.arrow(ctx, p, Dir::Right),
+            Key::ArrowUp => self.arrow(ctx, p, Dir::Up),
+            Key::ArrowDown => self.arrow(ctx, p, Dir::Down),
+            Key::Plus | Key::Equals => p.set_volume(volume + 5.0),
+            Key::Minus => p.set_volume(volume - 5.0),
             Key::M => p.set_mute(!muted),
             Key::F => self.toggle_fullscreen(ctx),
             Key::I => self.info = !self.info,
@@ -298,15 +388,30 @@ impl Overlay {
             Key::A => cycle_audio(p),
             Key::S => skip_marker(p),
             Key::N => return self.next_up(p).map(Action::Next),
-            Key::Escape => {
-                if self.menu.take().is_some() || std::mem::take(&mut self.info) {
-                    return None;
+            Key::Escape | Key::Backspace | Key::BrowserBack => {
+                let step = nav::player_back(
+                    self.menu.is_some(),
+                    self.info,
+                    self.on_controls,
+                    is_fullscreen(ctx),
+                    ten_foot,
+                );
+                match step {
+                    PlayerBack::CloseMenu => self.menu = None,
+                    PlayerBack::CloseInfo => self.info = false,
+                    PlayerBack::HideControls => {
+                        if let Some(id) = ctx.memory(|m| m.focused()) {
+                            ctx.memory_mut(|m| m.surrender_focus(id));
+                        }
+                        self.on_controls = false;
+                        // Let them fade now rather than three seconds on.
+                        if let Some(idle) = Instant::now().checked_sub(HIDE_AFTER) {
+                            self.last_activity = idle;
+                        }
+                    }
+                    PlayerBack::LeaveFullscreen => self.toggle_fullscreen(ctx),
+                    PlayerBack::Leave => return Some(Action::Back(None)),
                 }
-                if is_fullscreen(ctx) {
-                    self.toggle_fullscreen(ctx);
-                    return None;
-                }
-                return Some(Action::Back(None));
             }
             _ => {}
         }

@@ -32,7 +32,9 @@ format.
 ## Does it use hardware decoding?
 
 Yes. On Linux, H.264, HEVC, AV1 and VP9 decode in hardware up to 4K through
-VA-API or NVDEC. **Settings > Playback > Hardware decoding** turns it off.
+VA-API or NVDEC. **Settings > Playback > Decoding** chooses Auto (the
+default), Hardware copy-back, or Software, which uses the least graphics
+memory at the cost of more CPU.
 
 ## Does HDR work?
 

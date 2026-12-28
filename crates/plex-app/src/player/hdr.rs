@@ -10,6 +10,7 @@
 //! the display as HDR10. A TV's own Dolby Vision mode needs licensed hardware
 //! in the source device and is out of reach of any desktop window.
 
+use super::options::Platform;
 use super::state::VideoInfo;
 
 /// Where a playing item's picture is presented.
@@ -39,21 +40,47 @@ impl Output {
     /// draw them, so they come back on.
     #[must_use]
     pub fn options(self) -> Vec<(&'static str, &'static str)> {
+        self.options_on(Platform::CURRENT)
+    }
+
+    /// [`Self::options`] as they are on `platform`.
+    ///
+    /// On Windows the HDR window names its GPU API, `d3d11`. mpv's own
+    /// `auto` happens to try D3D11 first today (mpv v0.42.0
+    /// `video/out/gpu/context.c:80-82`), but its manual says that order "is
+    /// subject to change, and must not be relied upon" (`DOCS/man/options.rst:7337`).
+    /// D3D11 is the one that gives this window both things it is for:
+    /// `target-colorspace-hint` HDR output ("supported on Wayland, D3D11 and
+    /// winvk contexts", `options.rst:7410-7411`) and `d3d11va` frames drawn
+    /// without a copy (`video/out/vo_gpu_next.c:775-778` wraps them for
+    /// libplacebo; the `d3d11va` interop needs a D3D11 renderer,
+    /// `video/out/d3d11/hwdec_d3d11va.c:111`). Under Vulkan the same AMD or
+    /// Intel card would fall back to a copy. A single value is what mpv 0.37
+    /// accepts too: there `gpu-api` is one string, not yet a list
+    /// (v0.37.0 `video/out/gpu/context.c:269-270`).
+    #[must_use]
+    pub fn options_on(self, platform: Platform) -> Vec<(&'static str, &'static str)> {
         match self {
             Self::Embedded => vec![("vo", "libmpv")],
-            Self::HdrWindow { fullscreen } => vec![
-                ("vo", "gpu-next"),
-                // Tags the surface with the video's colour space, so a
-                // colour-managed compositor (KWin, Windows HDR) switches the
-                // display into HDR. Without known display parameters it stays
-                // off and mpv tone-maps instead.
-                ("target-colorspace-hint", "auto"),
-                ("force-window", "yes"),
-                ("fullscreen", if fullscreen { "yes" } else { "no" }),
-                ("osc", "yes"),
-                ("input-default-bindings", "yes"),
-                ("input-vo-keyboard", "yes"),
-            ],
+            Self::HdrWindow { fullscreen } => {
+                let mut options = vec![
+                    ("vo", "gpu-next"),
+                    // Tags the surface with the video's colour space, so a
+                    // colour-managed compositor (KWin, Windows HDR) switches the
+                    // display into HDR. Without known display parameters it stays
+                    // off and mpv tone-maps instead.
+                    ("target-colorspace-hint", "auto"),
+                    ("force-window", "yes"),
+                    ("fullscreen", if fullscreen { "yes" } else { "no" }),
+                    ("osc", "yes"),
+                    ("input-default-bindings", "yes"),
+                    ("input-vo-keyboard", "yes"),
+                ];
+                if platform == Platform::Windows {
+                    options.push(("gpu-api", "d3d11"));
+                }
+                options
+            }
         }
     }
 }
@@ -128,5 +155,25 @@ mod tests {
         let windowed = Output::HdrWindow { fullscreen: false }.options();
         assert!(windowed.contains(&("fullscreen", "no")));
         assert_eq!(Output::Embedded.options(), vec![("vo", "libmpv")]);
+    }
+
+    #[test]
+    fn only_the_windows_hdr_window_pins_its_gpu_api() {
+        let hdr = Output::HdrWindow { fullscreen: false };
+        let api = |output: Output, platform| {
+            output
+                .options_on(platform)
+                .into_iter()
+                .find(|(name, _)| *name == "gpu-api")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(api(hdr, Platform::Windows), Some("d3d11"));
+        for platform in [Platform::Linux, Platform::MacOs, Platform::Other] {
+            assert_eq!(api(hdr, platform), None, "{platform:?}");
+        }
+        for platform in [Platform::Windows, Platform::Linux, Platform::MacOs] {
+            assert_eq!(api(Output::Embedded, platform), None, "{platform:?}");
+        }
+        assert_eq!(hdr.options(), hdr.options_on(Platform::CURRENT));
     }
 }

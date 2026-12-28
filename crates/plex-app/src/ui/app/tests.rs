@@ -25,6 +25,20 @@ fn back_returns_to_the_entry_the_user_left_last() {
 }
 
 #[test]
+fn repeated_back_walks_the_whole_history_instead_of_bouncing() {
+    let mut ui = ui_without_worker();
+    ui.go(Entry::Home);
+    ui.go(section("11", "Movies"));
+    ui.go(Entry::Search);
+    assert!(ui.go_back());
+    assert_eq!(ui.current, Some(section("11", "Movies")));
+    assert!(ui.go_back());
+    assert_eq!(ui.current, Some(Entry::Home));
+    assert!(!ui.go_back());
+    assert_eq!(ui.current, Some(Entry::Home));
+}
+
+#[test]
 fn staying_on_one_entry_does_not_fill_the_history() {
     let mut history = History::default();
     for _ in 0..5 {
@@ -363,7 +377,7 @@ fn close_during_playback() -> Result<(), Box<dyn std::error::Error>> {
     let (cmd, commands) = mpsc::channel();
     let (_tx, events) = mpsc::channel();
     let mut ui = Ui::new(cmd, events);
-    ui.settings.hardware_decoding = false;
+    ui.settings.decoding = crate::player::options::Decoding::Software;
     ui.pending_play = Some(Box::new(PlayRequest {
         source: std::env::var("CHEWVY_TEST_VIDEO")?,
         header: plex_core::secret::SecretString::new("X-Test: local"),
@@ -389,7 +403,7 @@ fn close_during_playback() -> Result<(), Box<dyn std::error::Error>> {
     let mut progressed = false;
     for command in commands.try_iter() {
         match command {
-            Cmd::JellyfinProgress { time_ms, .. } if time_ms > 0 => progressed = true,
+            Cmd::Progress { time_ms, .. } if time_ms > 0 => progressed = true,
             Cmd::StopStream(session) => {
                 assert!(progressed, "video must advance before shutdown");
                 assert_eq!(session.as_deref(), Some("test-session"));
@@ -400,4 +414,180 @@ fn close_during_playback() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert_eq!(stopped, 1);
     Ok(())
+}
+
+#[test]
+fn a_closed_answer_channel_is_noticed_after_queued_answers_apply() {
+    let (cmd, _cmd_rx) = mpsc::channel();
+    let (ev_tx, ev) = mpsc::channel();
+    let mut ui = Ui::new(cmd, ev);
+    let _ = ev_tx.send(Ev::Status("Finding your servers…".into()));
+    drop(ev_tx);
+    assert!(!ui.worker_lost());
+    ui.drain_events();
+    assert_eq!(ui.status, "Finding your servers…");
+    assert!(ui.worker_lost());
+}
+
+#[test]
+fn a_live_worker_is_not_reported_lost() {
+    let (cmd, _cmd_rx) = mpsc::channel();
+    let (_ev_tx, ev) = mpsc::channel();
+    let mut ui = Ui::new(cmd, ev);
+    ui.drain_events();
+    ui.send(Cmd::Home);
+    assert!(!ui.worker_lost());
+}
+
+#[test]
+fn a_command_nobody_receives_marks_the_worker_lost() {
+    let (cmd, cmd_rx) = mpsc::channel();
+    let (_ev_tx, ev) = mpsc::channel();
+    let ui = Ui::new(cmd, ev);
+    drop(cmd_rx);
+    ui.send(Cmd::Home);
+    assert!(ui.worker_lost());
+}
+
+/// A [`Ui`] whose sends can be read back.
+fn ui_with_commands() -> (Ui, mpsc::Receiver<Cmd>) {
+    let (cmd, cmd_rx) = mpsc::channel();
+    let (_ev_tx, ev) = mpsc::channel();
+    (Ui::new(cmd, ev), cmd_rx)
+}
+
+fn libraries(server: &str) -> Ev {
+    Ev::Sections {
+        server: server.to_owned(),
+        sections: vec![("11".to_owned(), "Movies".to_owned())],
+    }
+}
+
+/// Someone browsing a library when the worker restarts stays in it: the
+/// start-up's libraries refresh the rail, its "no Plex" and status lines drop.
+#[test]
+fn a_worker_restart_leaves_the_user_where_they_are() {
+    let (mut ui, _cmds) = ui_with_commands();
+    ui.apply(libraries("Den"));
+    ui.go(section("11", "Movies"));
+    ui.apply(Ev::WorkerRestarted);
+    ui.apply(Ev::Error("restarted".to_owned()));
+    ui.apply(Ev::Status("Signed in. Finding your servers…".to_owned()));
+    ui.apply(Ev::Sections {
+        server: "Den".to_owned(),
+        sections: vec![
+            ("11".to_owned(), "Movies".to_owned()),
+            ("12".to_owned(), "Shows".to_owned()),
+        ],
+    });
+    ui.apply(Ev::NoPlex);
+    ui.apply(Ev::WorkerReady);
+    assert!(matches!(ui.screen, Screen::Connected));
+    assert_eq!(ui.current, Some(section("11", "Movies")));
+    assert_eq!(ui.sections.len(), 2, "the rail took the new libraries in");
+    assert!(!ui.resuming);
+    // After the start-up, answers act as they always do.
+    ui.apply(libraries("Den"));
+    assert_eq!(ui.current, Some(Entry::Home));
+}
+
+/// Without a restart the same answer is a connect, which opens Home.
+#[test]
+fn a_first_start_still_opens_home() {
+    let (mut ui, _cmds) = ui_with_commands();
+    ui.apply(Ev::WorkerReady);
+    ui.apply(libraries("Den"));
+    assert!(matches!(ui.screen, Screen::Connected));
+    assert_eq!(ui.current, Some(Entry::Home));
+}
+
+/// The window's close reports the last position the playing screen saw and
+/// ends the item's session, after the host has already stopped the player.
+#[test]
+fn closing_the_window_reports_where_the_item_stopped() {
+    let (mut ui, cmds) = ui_with_commands();
+    ui.closing = Some(playback::Closing {
+        session: Some("abc".to_owned()),
+        last: Some((12.5, true)),
+    });
+    crate::shell::host::WindowUi::close(&mut ui);
+    let sent: Vec<Cmd> = cmds.try_iter().collect();
+    assert!(matches!(
+        sent.as_slice(),
+        [
+            Cmd::Progress {
+                time_ms: 12_500,
+                paused: true,
+                ..
+            },
+            Cmd::StopStream(Some(session)),
+        ] if session == "abc"
+    ));
+    crate::shell::host::WindowUi::close(&mut ui);
+    assert!(cmds.try_iter().next().is_none(), "reported once");
+}
+
+/// Run `frames` frames of a page holding one button, the shell's end of frame
+/// after it, pressing Tab `tabs` times from the second frame on, and answer
+/// the button's id and the id egui's focus is on at the end.
+fn tab_through(tabs: usize, chrome_first: bool) -> (egui::Id, Option<egui::Id>) {
+    let ctx = egui::Context::default();
+    crate::ui::theme::apply(&ctx);
+    let mut shell = ui_without_worker();
+    let mut button = egui::Id::NULL;
+    for frame in 0..tabs + 3 {
+        let events = if (1..=tabs).contains(&frame) {
+            [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: Some(egui::Key::Tab),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |root| {
+            if chrome_first {
+                crate::ui::chrome::controls(root.ctx(), true);
+            }
+            egui::CentralPanel::default().show(root, |ui| {
+                button =
+                    crate::ui::controls::Button::new(crate::ui::controls::Kind::Secondary, "Page")
+                        .show(ui)
+                        .id;
+            });
+            if !chrome_first {
+                shell.finish_frame(root.ctx());
+            }
+        });
+        output.textures_delta.clear();
+    }
+    (button, ctx.memory(|m| m.focused()))
+}
+
+/// The window buttons come after the page in the Tab order: drawn first, they
+/// took the first three presses on every screen, one Enter from closing the app.
+#[test]
+fn the_first_tab_lands_in_the_page_not_on_the_window_buttons() {
+    let (button, focused) = tab_through(1, false);
+    assert_eq!(focused, Some(button));
+    // The order the shell used to draw in is what put them first.
+    let (button, focused) = tab_through(1, true);
+    assert!(focused.is_some());
+    assert_ne!(focused, Some(button));
+    // They are still reachable: the next Tab goes on to them.
+    let (button, focused) = tab_through(2, false);
+    assert!(focused.is_some());
+    assert_ne!(focused, Some(button));
 }

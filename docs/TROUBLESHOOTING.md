@@ -6,12 +6,24 @@ Find the symptom, then follow the steps. If a problem is not here, read
 
 ## Collect a log first
 
-Chewvy writes its log to standard error. A sign-in token never appears in a
-log line.
+Chewvy writes its log to standard error and to a log file. A sign-in token
+never appears in a log line, and every line written to the file is redacted
+once more on its way there.
 
-1. Start Chewvy from a terminal: `~/.local/bin/chewvy` on Linux.
+The log files are in:
+
+- Windows: `%LOCALAPPDATA%\chewvy\logs`
+- macOS: `~/Library/Logs/chewvy`
+- Linux: `$XDG_STATE_HOME/chewvy/logs` (usually `~/.local/state/chewvy/logs`)
+
+`chewvy.log` is the current run; `chewvy.1.log` to `chewvy.4.log` are the runs
+before it (each file is capped at 4 MiB). If Chewvy crashed, a
+`crash-<time>.txt` file next to them holds the error and a backtrace; on
+Windows a dialog names it. Set `CHEWVY_LOG_DIR` to put them somewhere else.
+
+1. Start Chewvy (from a terminal on Linux to also see the output live).
 2. For more detail, set the level: `RUST_LOG=debug ~/.local/bin/chewvy`.
-3. Attach the output to your bug report.
+3. Attach `chewvy.log` (and any crash report) to your bug report.
 
 For a problem with a Plex connection, also run:
 
@@ -48,10 +60,15 @@ The installer is not code-signed. Choose **More info**, then **Run anyway**.
 Compare the download with `SHA256SUMS` first if you want to be sure of it.
 See [Check a download](INSTALL.md#check-a-download).
 
-### Windows: `vulkan-1.dll` was not found
+### Windows: "the video player could not be loaded" or `vulkan-1.dll` was not found
 
-The bundled mpv loads the Vulkan loader, which a graphics driver installs.
-Install or update the driver for your GPU.
+Chewvy loads its bundled player, `libmpv-2.dll`, when it starts, and that DLL
+needs the Vulkan loader (`vulkan-1.dll` in `System32`), which a graphics
+driver installs. When either is missing Chewvy says so in a message before its
+window opens, with the Windows error text; the same message is in the log
+(`%LOCALAPPDATA%\chewvy\logs\chewvy.log`). Install or update the driver for
+your GPU, and check that `libmpv-2.dll` is still next to `chewvy.exe`. Remote
+desktop sessions and virtual machines often have no Vulkan runtime.
 
 ### macOS: "Chewvy cannot be opened"
 
@@ -117,7 +134,8 @@ Press **I** in the player to see what is playing and how it is decoded.
 ### Video stutters or the fans run hard
 
 1. Press **I** and check whether decoding is in hardware.
-2. Check that **Settings > Playback > Hardware decoding** is on.
+2. Check that **Settings > Playback > Decoding** is not on Software, and
+   try **Video quality** Balanced or Low: High spends far more GPU time.
 3. If the codec is one that only decodes in software here, choose a
    transcode from the quality menu. [The capability matrix](CAPABILITIES.md)
    lists which codecs decoded in hardware on the development machine.

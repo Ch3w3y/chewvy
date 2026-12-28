@@ -2,8 +2,8 @@
 # Cross-build chewvy.exe + chewvy-cli.exe for x86_64-pc-windows-gnu and assemble
 # a distributable zip: the two exes, the runtime libmpv-2.dll from an unpacked
 # libmpv development package, every mingw runtime DLL their PE imports demand,
-# the icon and the licence texts. Nothing is downloaded here. The staging
-# directory it leaves behind is what build-installer.sh packs.
+# the icon, README.txt and the licence texts. Nothing is downloaded here. The
+# staging directory it leaves behind is what build-installer.sh packs.
 set -euo pipefail
 # DLL names are ASCII and Windows compares them case-insensitively; keep the
 # lowercasing below byte-wise regardless of the machine locale.
@@ -23,9 +23,9 @@ Options:
 
 Environment:
   MPV_DIR       unpacked libmpv development package in the shinchiro
-                mpv-dev-x86_64-*.7z layout (include/mpv/*.h + libmpv.dll.a +
-                libmpv-2.dll). Required: it is both what the build links for
-                -lmpv and where the runtime libmpv-2.dll comes from.
+                mpv-dev-x86_64-*.7z layout (include/mpv/*.h + libmpv-2.dll).
+                Required: the build reads the headers from it, and the
+                runtime libmpv-2.dll (loaded at start, not linked) comes from it.
   MINGW_DLL_DIR colon-separated extra directories searched for mingw runtime
                 DLLs, ahead of the built-in candidates
   OBJDUMP       PE-capable objdump to read import tables with
@@ -96,7 +96,7 @@ if [[ $SKIP_BUILD -eq 0 ]]; then
     export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
     if [[ -z ${MPV_DIR:-} ]]; then
         fail "MPV_DIR is not set: point it at an unpacked libmpv dev package \
-(the shinchiro mpv-dev-x86_64-*.7z layout); the build needs libmpv.dll.a and \
+(the shinchiro mpv-dev-x86_64-*.7z layout); the build needs its headers and \
 this script takes libmpv-2.dll from the same package"
     fi
     echo "build-zip.sh: cargo build --release --locked --target $TARGET (jobs=${CARGO_BUILD_JOBS})"
@@ -307,8 +307,11 @@ exes/DLLs or their dependencies). Looked in:" >&2
     queue_imports "$STAGE/$(basename -- "$src")"
 done
 
-# The icon the shortcuts use, and the licences of everything in the package.
+# The icon the shortcuts use, the notes for someone who unpacked the zip
+# (requirements, notably the driver-provided vulkan-1.dll, and where logs go),
+# and the licences of everything in the package.
 install -m 0644 "$SCRIPT_DIR/chewvy.ico" "$STAGE/"
+install -m 0644 "$SCRIPT_DIR/README.txt" "$STAGE/"
 install -m 0644 "$ROOT/LICENSE" "$STAGE/LICENSE.txt"
 install -m 0644 "$ROOT/THIRD-PARTY-NOTICES.md" "$STAGE/"
 python3 "$ROOT/scripts/gen_third_party_licenses.py" \
