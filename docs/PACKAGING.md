@@ -274,11 +274,7 @@ MinGW-built release binaries. It:
 3. runs clippy over the workspace with `-D warnings`;
 4. runs the unit tests of `plex-core`, `jellyfin-core` and `plex-app`, which
    decide the run;
-5. runs the same crates' integration tests, reported but not yet deciding the
-   run (`continue-on-error`) until they have been seen passing on Windows.
-
-The job has not run yet at the time of writing: the workflow was written and
-linted (actionlint with shellcheck) on Linux.
+5. requires the integration tests for all three crates to pass.
 
 ## Releases
 

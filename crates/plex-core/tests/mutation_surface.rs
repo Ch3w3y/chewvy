@@ -409,7 +409,7 @@ fn collect_rust(dir: &Path, root: &Path, out: &mut Vec<ScannedFile>) {
                 .strip_prefix(root)
                 .expect("scan: file must be under crates/")
                 .to_string_lossy()
-                .into_owned();
+                .replace(std::path::MAIN_SEPARATOR, "/");
             let source = std::fs::read_to_string(&path).expect("scan: source must read");
             out.push(ScannedFile {
                 rel,

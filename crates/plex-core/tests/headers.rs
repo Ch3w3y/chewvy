@@ -282,8 +282,8 @@ fn client_identifier_is_a_stable_per_install_uuid_on_a_0600_identity_file() {
         first.client_identifier
     );
 
-    let mode = dir.mode_of(&path);
-    assert_eq!(mode & 0o777, 0o600, "the identity file must be 0600");
+    #[cfg(unix)]
+    assert_eq!(dir.mode_of(&path), 0o600, "the identity file must be 0600");
 
     // The identity file holds the identifier and nothing secret.
     let text = std::fs::read_to_string(&path).expect("identity file must be readable");

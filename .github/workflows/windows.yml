@@ -107,8 +107,4 @@ jobs:
           cargo test --locked -p plex-core -p jellyfin-core --lib
           cargo test --locked -p plex-app --lib --bins
       - name: Integration tests (plex-core, jellyfin-core, plex-app)
-        # Reported without deciding the run until they have been seen green on
-        # Windows: some were written on Linux and may assume its paths. Remove
-        # continue-on-error once a run passes.
-        continue-on-error: true
         run: cargo test --locked -p plex-core -p jellyfin-core -p plex-app --test '*' --no-fail-fast
